@@ -1,0 +1,6 @@
+{
+  "name": "PoshanDrishti",
+  "description": "Smart computer vision and IoT Mid-Day Meal quality monitoring, hygiene auditing, real-time district authority alerts, and automatic plate-based student attendance tracker for Indian government schools.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,324 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core primitive helpers
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isAdmin() {
+      return isVerified() && (
+        request.auth.token.email == 'sardarasifjahan786@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isValidBoundedStringList(arr, maxSize) {
+      return arr is list && arr.size() <= maxSize && (arr.size() == 0 || (arr[0] is string && arr[0].size() <= 160));
+    }
+
+    function isValidNumberRange(val, minVal, maxVal) {
+      return (val is int || val is float) && val >= minVal && val <= maxVal;
+    }
+
+    function isValidIntRange(val, minVal, maxVal) {
+      return val is int && val >= minVal && val <= maxVal;
+    }
+
+    // Entity Validation Blueprints (called on BOTH create and update)
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'email', 'role', 'schoolCode', 'district', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'displayName', 'email', 'role', 'schoolCode', 'district', 'createdAt', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        isValidString(data.displayName, 1, 100) &&
+        isValidString(data.email, 3, 160) &&
+        data.role in ['school_operator', 'district_officer'] &&
+        isValidString(data.schoolCode, 1, 40) &&
+        isValidString(data.district, 1, 80) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSchool(data) {
+      return data.keys().hasAll(['schoolCode', 'name', 'district', 'block', 'enrolledPrimary', 'enrolledUpperPrimary', 'deviceId', 'ownerId', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['schoolCode', 'name', 'district', 'block', 'enrolledPrimary', 'enrolledUpperPrimary', 'deviceId', 'ownerId', 'createdAt', 'updatedAt']) &&
+        isValidString(data.schoolCode, 2, 40) &&
+        data.schoolCode.matches('^[a-zA-Z0-9_\\-]+$') &&
+        isValidString(data.name, 2, 140) &&
+        isValidString(data.district, 2, 80) &&
+        isValidString(data.block, 2, 80) &&
+        isValidIntRange(data.enrolledPrimary, 0, 5000) &&
+        isValidIntRange(data.enrolledUpperPrimary, 0, 5000) &&
+        isValidString(data.deviceId, 2, 48) &&
+        data.deviceId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        isValidId(data.ownerId) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidInspection(data) {
+      return data.keys().hasAll([
+          'schoolId', 'schoolName', 'ownerId', 'sourceLabel', 'mode', 'gradeGroup',
+          'overallScore', 'status', 'foodItems', 'caloriesEstimate', 'proteinEstimateG',
+          'hygieneScore', 'hygieneIssues', 'studentsDetected', 'platesWithFood', 'emptyPlates',
+          'temperatureC', 'humidityPct', 'gasVocPpm', 'waterTdsPpm', 'plateWeightG',
+          'handwashCount', 'summary', 'recommendedAction', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'schoolId', 'schoolName', 'ownerId', 'sourceLabel', 'mode', 'gradeGroup',
+          'overallScore', 'status', 'foodItems', 'caloriesEstimate', 'proteinEstimateG',
+          'hygieneScore', 'hygieneIssues', 'studentsDetected', 'platesWithFood', 'emptyPlates',
+          'temperatureC', 'humidityPct', 'gasVocPpm', 'waterTdsPpm', 'plateWeightG',
+          'handwashCount', 'summary', 'recommendedAction', 'createdAt'
+        ]) &&
+        isValidId(data.schoolId) &&
+        isValidString(data.schoolName, 2, 140) &&
+        isValidId(data.ownerId) &&
+        isValidString(data.sourceLabel, 1, 100) &&
+        data.mode in ['meal_quality', 'student_attendance', 'kitchen_hygiene'] &&
+        data.gradeGroup in ['PRIMARY', 'UPPER_PRIMARY'] &&
+        isValidIntRange(data.overallScore, 0, 100) &&
+        data.status in ['PASS', 'WARNING', 'CRITICAL'] &&
+        isValidBoundedStringList(data.foodItems, 10) &&
+        isValidIntRange(data.caloriesEstimate, 0, 3000) &&
+        isValidNumberRange(data.proteinEstimateG, 0, 200) &&
+        isValidIntRange(data.hygieneScore, 0, 100) &&
+        isValidBoundedStringList(data.hygieneIssues, 10) &&
+        isValidIntRange(data.studentsDetected, 0, 200) &&
+        isValidIntRange(data.platesWithFood, 0, 200) &&
+        isValidIntRange(data.emptyPlates, 0, 200) &&
+        isValidNumberRange(data.temperatureC, 0, 150) &&
+        isValidNumberRange(data.humidityPct, 0, 100) &&
+        isValidNumberRange(data.gasVocPpm, 0, 2000) &&
+        isValidNumberRange(data.waterTdsPpm, 0, 3000) &&
+        isValidNumberRange(data.plateWeightG, 0, 2500) &&
+        isValidIntRange(data.handwashCount, 0, 5000) &&
+        isValidString(data.summary, 1, 600) &&
+        isValidString(data.recommendedAction, 1, 400) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidAlert(data) {
+      return data.keys().hasAll([
+          'schoolId', 'schoolName', 'district', 'inspectionId', 'ownerId',
+          'severity', 'category', 'title', 'message', 'recipientRole',
+          'status', 'resolutionNote', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'schoolId', 'schoolName', 'district', 'inspectionId', 'ownerId',
+          'severity', 'category', 'title', 'message', 'recipientRole',
+          'status', 'resolutionNote', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.schoolId) &&
+        isValidString(data.schoolName, 2, 140) &&
+        isValidString(data.district, 2, 80) &&
+        isValidString(data.inspectionId, 0, 128) &&
+        isValidId(data.ownerId) &&
+        data.severity in ['WARNING', 'CRITICAL'] &&
+        data.category in ['FOOD_QUALITY', 'HYGIENE', 'TEMPERATURE', 'SPOILAGE_GAS', 'WATER_TDS', 'PORTION_WEIGHT'] &&
+        isValidString(data.title, 2, 160) &&
+        isValidString(data.message, 2, 600) &&
+        isValidString(data.recipientRole, 2, 80) &&
+        data.status in ['OPEN', 'ACKNOWLEDGED', 'RESOLVED'] &&
+        isValidString(data.resolutionNote, 0, 400) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAttendanceLog(data) {
+      return data.keys().hasAll([
+          'schoolId', 'schoolName', 'ownerId', 'dateKey', 'gradeGroup',
+          'studentsDetected', 'platesWithFood', 'emptyPlates', 'mealType',
+          'avgPlateWeightG', 'verifiedByVision', 'notes', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'schoolId', 'schoolName', 'ownerId', 'dateKey', 'gradeGroup',
+          'studentsDetected', 'platesWithFood', 'emptyPlates', 'mealType',
+          'avgPlateWeightG', 'verifiedByVision', 'notes', 'createdAt'
+        ]) &&
+        isValidId(data.schoolId) &&
+        isValidString(data.schoolName, 2, 140) &&
+        isValidId(data.ownerId) &&
+        data.dateKey is string &&
+        data.dateKey.size() == 10 &&
+        data.dateKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+        data.gradeGroup in ['PRIMARY', 'UPPER_PRIMARY'] &&
+        isValidIntRange(data.studentsDetected, 0, 500) &&
+        isValidIntRange(data.platesWithFood, 0, 500) &&
+        isValidIntRange(data.emptyPlates, 0, 500) &&
+        isValidString(data.mealType, 1, 80) &&
+        isValidNumberRange(data.avgPlateWeightG, 0, 2500) &&
+        data.verifiedByVision is bool &&
+        isValidString(data.notes, 0, 300) &&
+        data.createdAt is timestamp;
+    }
+
+    // Users collection (PII isolated to owner or admin)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isVerified() &&
+        isValidId(userId) &&
+        isOwner(userId) &&
+        isValidUserProfile(incoming()) &&
+        incoming().uid == request.auth.uid &&
+        incoming().role == 'school_operator' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerified() &&
+        isValidId(userId) &&
+        isValidUserProfile(incoming()) &&
+        (isOwner(userId) || isAdmin()) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            incoming().role == existing().role &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'schoolCode', 'district', 'updatedAt'])
+          )
+        );
+      allow delete: if false;
+    }
+
+    // Schools collection
+    match /schools/{schoolId} {
+      allow get: if isSignedIn() && isValidId(schoolId) && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow create: if isVerified() &&
+        isValidId(schoolId) &&
+        isValidSchool(incoming()) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerified() &&
+        isValidId(schoolId) &&
+        isValidSchool(incoming()) &&
+        (existing().ownerId == request.auth.uid || isAdmin()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'district', 'block', 'enrolledPrimary', 'enrolledUpperPrimary', 'deviceId', 'updatedAt'
+        ]);
+      allow delete: if isVerified() && isValidId(schoolId) && (existing().ownerId == request.auth.uid || isAdmin());
+    }
+
+    // Inspections collection
+    match /inspections/{inspectionId} {
+      allow get: if isSignedIn() && isValidId(inspectionId) && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow create: if isVerified() &&
+        isValidId(inspectionId) &&
+        isValidInspection(incoming()) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        (
+          exists(/databases/$(database)/documents/schools/$(incoming().schoolId)) ||
+          existsAfter(/databases/$(database)/documents/schools/$(incoming().schoolId))
+        );
+      allow update: if false;
+      allow delete: if isVerified() && isValidId(inspectionId) && (existing().ownerId == request.auth.uid || isAdmin());
+    }
+
+    // Real-time District Authority Alerts collection
+    match /alerts/{alertId} {
+      allow get: if isSignedIn() && isValidId(alertId) && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow create: if isVerified() &&
+        isValidId(alertId) &&
+        isValidAlert(incoming()) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().status == 'OPEN' &&
+        incoming().resolutionNote == '' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          exists(/databases/$(database)/documents/schools/$(incoming().schoolId)) ||
+          existsAfter(/databases/$(database)/documents/schools/$(incoming().schoolId))
+        );
+      allow update: if isVerified() &&
+        isValidId(alertId) &&
+        isValidAlert(incoming()) &&
+        (existing().ownerId == request.auth.uid || isAdmin()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().schoolId == existing().schoolId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (existing().status != 'RESOLVED' || isAdmin()) &&
+        (
+          // Action: Acknowledge
+          (
+            existing().status == 'OPEN' &&
+            incoming().status == 'ACKNOWLEDGED' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          ) ||
+          // Action: Resolve
+          (
+            incoming().status == 'RESOLVED' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'resolutionNote', 'updatedAt'])
+          ) ||
+          isAdmin()
+        );
+      allow delete: if isVerified() && isValidId(alertId) && (existing().ownerId == request.auth.uid || isAdmin());
+    }
+
+    // Automatic plate-based student attendance logs
+    match /attendanceLogs/{logId} {
+      allow get: if isSignedIn() && isValidId(logId) && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow create: if isVerified() &&
+        isValidId(logId) &&
+        isValidAttendanceLog(incoming()) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        (
+          exists(/databases/$(database)/documents/schools/$(incoming().schoolId)) ||
+          existsAfter(/databases/$(database)/documents/schools/$(incoming().schoolId))
+        );
+      allow update: if false;
+      allow delete: if isVerified() && isValidId(logId) && (existing().ownerId == request.auth.uid || isAdmin());
+    }
+
+    // Locked admins registry (managed outside client SDK)
+    match /admins/{adminId} {
+      allow read, write: if false;
+    }
+
+    // Connection check doc
+    match /test/{docId} {
+      allow get: if false;
+    }
+  }
+}

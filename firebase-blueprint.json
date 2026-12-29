@@ -1,0 +1,191 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated school operator or district authority profile.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "maxLength": 100 },
+        "email": { "type": "string", "format": "email", "maxLength": 160 },
+        "role": { "type": "string", "enum": ["school_operator", "district_officer"] },
+        "schoolCode": { "type": "string", "maxLength": 40 },
+        "district": { "type": "string", "maxLength": 80 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "email", "role", "schoolCode", "district", "createdAt", "updatedAt"]
+    },
+    "School": {
+      "title": "School",
+      "description": "Indian government school registered with a PoshanDrishti edge monitoring unit.",
+      "type": "object",
+      "properties": {
+        "schoolCode": { "type": "string", "maxLength": 40, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "maxLength": 140 },
+        "district": { "type": "string", "maxLength": 80 },
+        "block": { "type": "string", "maxLength": 80 },
+        "enrolledPrimary": { "type": "integer" },
+        "enrolledUpperPrimary": { "type": "integer" },
+        "deviceId": { "type": "string", "maxLength": 48, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["schoolCode", "name", "district", "block", "enrolledPrimary", "enrolledUpperPrimary", "deviceId", "ownerId", "createdAt", "updatedAt"]
+    },
+    "Inspection": {
+      "title": "Inspection",
+      "description": "Computer vision and IoT sensor meal quality and hygiene inspection record.",
+      "type": "object",
+      "properties": {
+        "schoolId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "schoolName": { "type": "string", "maxLength": 140 },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "sourceLabel": { "type": "string", "maxLength": 100 },
+        "mode": { "type": "string", "enum": ["meal_quality", "student_attendance", "kitchen_hygiene"] },
+        "gradeGroup": { "type": "string", "enum": ["PRIMARY", "UPPER_PRIMARY"] },
+        "overallScore": { "type": "integer" },
+        "status": { "type": "string", "enum": ["PASS", "WARNING", "CRITICAL"] },
+        "foodItems": { "type": "array" },
+        "caloriesEstimate": { "type": "integer" },
+        "proteinEstimateG": { "type": "number" },
+        "hygieneScore": { "type": "integer" },
+        "hygieneIssues": { "type": "array" },
+        "studentsDetected": { "type": "integer" },
+        "platesWithFood": { "type": "integer" },
+        "emptyPlates": { "type": "integer" },
+        "temperatureC": { "type": "number" },
+        "humidityPct": { "type": "number" },
+        "gasVocPpm": { "type": "number" },
+        "waterTdsPpm": { "type": "number" },
+        "plateWeightG": { "type": "number" },
+        "handwashCount": { "type": "integer" },
+        "summary": { "type": "string", "maxLength": 600 },
+        "recommendedAction": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "schoolId",
+        "schoolName",
+        "ownerId",
+        "sourceLabel",
+        "mode",
+        "gradeGroup",
+        "overallScore",
+        "status",
+        "foodItems",
+        "caloriesEstimate",
+        "proteinEstimateG",
+        "hygieneScore",
+        "hygieneIssues",
+        "studentsDetected",
+        "platesWithFood",
+        "emptyPlates",
+        "temperatureC",
+        "humidityPct",
+        "gasVocPpm",
+        "waterTdsPpm",
+        "plateWeightG",
+        "handwashCount",
+        "summary",
+        "recommendedAction",
+        "createdAt"
+      ]
+    },
+    "Alert": {
+      "title": "Alert",
+      "description": "Real-time alert dispatched to District Education Officer or Block Education Officer.",
+      "type": "object",
+      "properties": {
+        "schoolId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "schoolName": { "type": "string", "maxLength": 140 },
+        "district": { "type": "string", "maxLength": 80 },
+        "inspectionId": { "type": "string", "maxLength": 128 },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "severity": { "type": "string", "enum": ["WARNING", "CRITICAL"] },
+        "category": { "type": "string", "enum": ["FOOD_QUALITY", "HYGIENE", "TEMPERATURE", "SPOILAGE_GAS", "WATER_TDS", "PORTION_WEIGHT"] },
+        "title": { "type": "string", "maxLength": 160 },
+        "message": { "type": "string", "maxLength": 600 },
+        "recipientRole": { "type": "string", "maxLength": 80 },
+        "status": { "type": "string", "enum": ["OPEN", "ACKNOWLEDGED", "RESOLVED"] },
+        "resolutionNote": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "schoolId",
+        "schoolName",
+        "district",
+        "inspectionId",
+        "ownerId",
+        "severity",
+        "category",
+        "title",
+        "message",
+        "recipientRole",
+        "status",
+        "resolutionNote",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AttendanceLog": {
+      "title": "AttendanceLog",
+      "description": "Automated meal attendance log verified by detecting students holding plates containing meals.",
+      "type": "object",
+      "properties": {
+        "schoolId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "schoolName": { "type": "string", "maxLength": 140 },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "dateKey": { "type": "string", "maxLength": 10, "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+        "gradeGroup": { "type": "string", "enum": ["PRIMARY", "UPPER_PRIMARY"] },
+        "studentsDetected": { "type": "integer" },
+        "platesWithFood": { "type": "integer" },
+        "emptyPlates": { "type": "integer" },
+        "mealType": { "type": "string", "maxLength": 80 },
+        "avgPlateWeightG": { "type": "number" },
+        "verifiedByVision": { "type": "boolean" },
+        "notes": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "schoolId",
+        "schoolName",
+        "ownerId",
+        "dateKey",
+        "gradeGroup",
+        "studentsDetected",
+        "platesWithFood",
+        "emptyPlates",
+        "mealType",
+        "avgPlateWeightG",
+        "verifiedByVision",
+        "notes",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private authenticated operator profile (PII email strictly restricted to owner or admin)."
+    },
+    "/schools/{schoolId}": {
+      "schema": { "$ref": "#/entities/School" },
+      "description": "Registered Indian government school records and edge device mappings."
+    },
+    "/inspections/{inspectionId}": {
+      "schema": { "$ref": "#/entities/Inspection" },
+      "description": "Meal quality and hygiene vision + IoT inspection audit logs."
+    },
+    "/alerts/{alertId}": {
+      "schema": { "$ref": "#/entities/Alert" },
+      "description": "Real-time alerts dispatched to district authorities with open/acknowledged/resolved state."
+    },
+    "/attendanceLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AttendanceLog" },
+      "description": "Plate-based automatic student attendance counts linked to schools."
+    }
+  }
+}
