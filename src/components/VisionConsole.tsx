@@ -6,16 +6,19 @@ import {
   Eye,
   EyeOff,
   Loader2,
+  Play,
   Save,
   ScanSearch,
   Send,
   ShieldAlert,
+  Square,
   Thermometer,
   Droplets,
   Wind,
   Scale,
   Hand,
   Upload,
+  UserCheck,
   Video,
   X,
 } from 'lucide-react';
@@ -28,19 +31,29 @@ import {
 } from '../data/presets';
 import type {
   GradeGroup,
-  InspectionMode,
   InspectionRecord,
+  LiveIdentifyResult,
   SchoolRecord,
   SensorReadings,
+  StudentMealRecord,
+  StudentRosterRecord,
   VisionDetection,
   VisionInspectionResult,
 } from '../types/poshan';
-import { formatTimestamp, saveInspectionBundle } from '../lib/firestoreService';
+import {
+  createStudentMealRecord,
+  formatTimestamp,
+  getTodayDateKey,
+  saveInspectionBundle,
+  upsertTodayStudentMeal,
+} from '../lib/firestoreService';
 
 interface VisionConsoleProps {
   userUid: string | null;
   school: SchoolRecord | null;
   recentInspections: InspectionRecord[];
+  roster: StudentRosterRecord[];
+  studentMeals: StudentMealRecord[];
   onRequireSignIn: () => void;
   onNotify: (tone: 'success' | 'error' | 'info', msg: string) => void;
 }
@@ -63,47 +76,148 @@ function getBoxColor(category: VisionDetection['category']): { stroke: string; b
 }
 
 async function urlToBase64(url: string): Promise<{ base64: string; mimeType: string }> {
+  if (url.startsWith('data:')) {
+    const match = /^data:(image\/[a-zA-Z+]+);/.exec(url);
+    return { base64: url, mimeType: match ? match[1] : 'image/jpeg' };
+  }
   const response = await fetch(url);
   if (!response.ok) {
-    throw new Error('Could not load selected image preset.');
+    throw new Error('Could not load camera image.');
   }
   const blob = await response.blob();
-  const mimeType = blob.type && ['image/jpeg', 'image/png', 'image/webp'].includes(blob.type)
-    ? blob.type
-    : 'image/jpeg';
+  const mimeType =
+    blob.type && ['image/jpeg', 'image/png', 'image/webp'].includes(blob.type)
+      ? blob.type
+      : 'image/jpeg';
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
-    reader.onloadend = () => {
-      const result = typeof reader.result === 'string' ? reader.result : '';
-      resolve({ base64: result, mimeType });
-    };
+    reader.onloadend = () => resolve({ base64: typeof reader.result === 'string' ? reader.result : '', mimeType });
     reader.onerror = () => reject(new Error('Failed to read image data.'));
     reader.readAsDataURL(blob);
   });
+}
+
+async function compressToThumb(source: string): Promise<string> {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      const maxW = 260;
+      const scale = Math.min(1, maxW / (img.naturalWidth || 260));
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round((img.naturalWidth || 260) * scale));
+      canvas.height = Math.max(1, Math.round((img.naturalHeight || 195) * scale));
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        resolve('');
+        return;
+      }
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      let q = 0.65;
+      let out = canvas.toDataURL('image/jpeg', q);
+      while (out.length > 55000 && q > 0.25) {
+        q -= 0.1;
+        out = canvas.toDataURL('image/jpeg', q);
+      }
+      resolve(out.length <= 59500 ? out : '');
+    };
+    img.onerror = () => resolve('');
+    img.src = source;
+  });
+}
+
+function DetectionOverlays({ detections }: { detections: VisionDetection[] }) {
+  return (
+    <div className="absolute inset-0 pointer-events-none">
+      {detections.map((det, idx) => {
+        const [ymin, xmin, ymax, xmax] = det.box_2d;
+        const top = Math.max(0, Math.min(97, ymin / 10));
+        const left = Math.max(0, Math.min(97, xmin / 10));
+        const height = Math.max(3, Math.min(100 - top, (ymax - ymin) / 10));
+        const width = Math.max(3, Math.min(100 - left, (xmax - xmin) / 10));
+        const colors = getBoxColor(det.category);
+        return (
+          <div
+            key={`${det.label}-${idx}`}
+            style={{
+              top: `${top}%`,
+              left: `${left}%`,
+              width: `${width}%`,
+              height: `${height}%`,
+              borderColor: colors.stroke,
+            }}
+            className="absolute border-2 rounded-[2px]"
+          >
+            <span
+              style={{ backgroundColor: colors.bg, color: colors.text }}
+              className="absolute -top-5 left-0 px-1.5 py-0.5 text-[10px] font-medium font-mono leading-none whitespace-nowrap rounded-t-[2px]"
+            >
+              {det.label}
+            </span>
+          </div>
+        );
+      })}
+    </div>
+  );
 }
 
 export function VisionConsole({
   userUid,
   school,
   recentInspections,
+  roster,
+  studentMeals,
   onRequireSignIn,
   onNotify,
 }: VisionConsoleProps) {
-  const [activePresetId, setActivePresetId] = useState<string>(SCENE_PRESETS[0].id);
-  const [imageUrl, setImageUrl] = useState<string>(SCENE_PRESETS[0].imageUrl);
-  const [imageLabel, setImageLabel] = useState<string>(SCENE_PRESETS[0].label);
-  const [customBase64, setCustomBase64] = useState<string | null>(null);
-  const [customMimeType, setCustomMimeType] = useState<string>('image/jpeg');
-  const [imgFailed, setImgFailed] = useState(false);
-
-  const [mode, setMode] = useState<InspectionMode>(SCENE_PRESETS[0].mode);
-  const [gradeGroup, setGradeGroup] = useState<GradeGroup>(SCENE_PRESETS[0].gradeGroup);
+  const [layoutMode, setLayoutMode] = useState<'dual' | 'single'>('dual');
+  const [gradeGroup, setGradeGroup] = useState<GradeGroup>('PRIMARY');
   const [sensors, setSensors] = useState<SensorReadings>({ ...SCENE_PRESETS[0].sensors });
 
+  // Live Auto-Detect face & meal loop state
+  const [liveAutoActive, setLiveAutoActive] = useState(false);
+  const [autoUpdateRosterMatch, setAutoUpdateRosterMatch] = useState(true);
+  const [liveScanning, setLiveScanning] = useState(false);
+  const [liveIdentify, setLiveIdentify] = useState<LiveIdentifyResult | null>(null);
+  const [matchedStudent, setMatchedStudent] = useState<StudentRosterRecord | null>(null);
+  const [lastLiveSyncMsg, setLastLiveSyncMsg] = useState<string>('');
+  const liveInFlightRef = useRef(false);
+
+  // Available physical video devices (when user connects 2 USB/laptop cameras)
+  const [videoDevices, setVideoDevices] = useState<MediaDeviceInfo[]>([]);
+
+  // Camera 1: Overhead Meal Quality Feed
+  const [mealPresetId, setMealPresetId] = useState<string>(SCENE_PRESETS[0].id);
+  const [mealUrl, setMealUrl] = useState<string>(SCENE_PRESETS[0].imageUrl);
+  const [mealLabel, setMealLabel] = useState<string>(SCENE_PRESETS[0].label);
+  const [mealDeviceId, setMealDeviceId] = useState<string>('');
+  const [mealCamActive, setMealCamActive] = useState(false);
+  const [mealImgFailed, setMealImgFailed] = useState(false);
+  const mealVideoRef = useRef<HTMLVideoElement | null>(null);
+  const mealStreamRef = useRef<MediaStream | null>(null);
+  const mealFileRef = useRef<HTMLInputElement | null>(null);
+
+  // Camera 2: Student & Plate Attendance Feed
+  const [studentUrl, setStudentUrl] = useState<string>(SCENE_PRESETS[2].imageUrl);
+  const [studentLabel, setStudentLabel] = useState<string>(SCENE_PRESETS[2].label);
+  const [studentDeviceId, setStudentDeviceId] = useState<string>('');
+  const [studentCamActive, setStudentCamActive] = useState(false);
+  const [studentImgFailed, setStudentImgFailed] = useState(false);
+  const studentVideoRef = useRef<HTMLVideoElement | null>(null);
+  const studentStreamRef = useRef<MediaStream | null>(null);
+  const studentFileRef = useRef<HTMLInputElement | null>(null);
+
+  // Vision results for both cameras
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [analysisError, setAnalysisError] = useState<string | null>(null);
-  const [result, setResult] = useState<VisionInspectionResult | null>(null);
+  const [mealResult, setMealResult] = useState<VisionInspectionResult | null>(null);
+  const [studentResult, setStudentResult] = useState<VisionInspectionResult | null>(null);
   const [showBoxes, setShowBoxes] = useState(true);
+
+  // Quick student identity capture linked with dual-camera save
+  const [studentName, setStudentName] = useState('');
+  const [rollNumber, setRollNumber] = useState('');
+  const [className, setClassName] = useState('Class 4-A');
 
   const [recipientRole, setRecipientRole] = useState<string>(DISTRICT_ALERT_RECIPIENTS[0]);
   const [autoSendAlert, setAutoSendAlert] = useState(true);
@@ -111,100 +225,256 @@ export function VisionConsole({
   const [isSaving, setIsSaving] = useState(false);
   const [savedFlag, setSavedFlag] = useState(false);
 
-  const [cameraActive, setCameraActive] = useState(false);
-  const videoRef = useRef<HTMLVideoElement | null>(null);
-  const streamRef = useRef<MediaStream | null>(null);
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
-
   const breaches = evaluateSensorBreaches(sensors, gradeGroup);
   const nutritionNorm = getNutritionNorm(gradeGroup);
   const minWeight = getMinWeightForGrade(gradeGroup);
 
+  const refreshDevices = async () => {
+    if (!navigator.mediaDevices?.enumerateDevices) return;
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const cams = devices.filter((d) => d.kind === 'videoinput');
+      setVideoDevices(cams);
+      if (cams.length >= 1 && !mealDeviceId) setMealDeviceId(cams[0].deviceId);
+      if (cams.length >= 2 && !studentDeviceId) setStudentDeviceId(cams[1].deviceId);
+    } catch {
+      // ignore enumeration errors
+    }
+  };
+
   useEffect(() => {
+    void refreshDevices();
     return () => {
-      if (streamRef.current) {
-        streamRef.current.getTracks().forEach((t) => t.stop());
-      }
+      mealStreamRef.current?.getTracks().forEach((t) => t.stop());
+      studentStreamRef.current?.getTracks().forEach((t) => t.stop());
     };
   }, []);
 
-  const stopCamera = () => {
-    if (streamRef.current) {
-      streamRef.current.getTracks().forEach((t) => t.stop());
-      streamRef.current = null;
+  const runLiveIdentifyCycle = async () => {
+    if (liveInFlightRef.current) return;
+    liveInFlightRef.current = true;
+    setLiveScanning(true);
+    setAnalysisError(null);
+    try {
+      const studentSrc = studentCamActive
+        ? grabFrameFromVideo(studentVideoRef.current) || studentUrl
+        : studentUrl;
+      const mealSrc =
+        layoutMode === 'dual'
+          ? mealCamActive
+            ? grabFrameFromVideo(mealVideoRef.current) || mealUrl
+            : mealUrl
+          : '';
+
+      const studentPayload = await urlToBase64(studentSrc);
+      const mealPayload = mealSrc ? await urlToBase64(mealSrc) : null;
+
+      const response = await fetch('/api/identify-live', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          studentFrameBase64: studentPayload.base64,
+          studentMimeType: studentPayload.mimeType,
+          mealFrameBase64: mealPayload?.base64 || '',
+          mealMimeType: mealPayload?.mimeType || 'image/jpeg',
+          gradeGroup,
+          roster: roster.slice(0, 12).map((r) => ({
+            id: r.id,
+            studentName: r.studentName,
+            rollNumber: r.rollNumber,
+            gender: r.gender,
+            className: r.className,
+            section: r.section,
+            photoThumbUrl: r.photoThumbUrl,
+          })),
+        }),
+      });
+      const json = await response.json();
+      if (!response.ok) {
+        throw new Error(json.error || `Live identification failed (${response.status}).`);
+      }
+
+      const res = json.result as LiveIdentifyResult;
+      setLiveIdentify(res);
+
+      const found = res.matchedStudentId
+        ? roster.find((r) => r.id === res.matchedStudentId) || null
+        : null;
+      setMatchedStudent(found);
+
+      if (found) {
+        setStudentName(found.studentName);
+        setRollNumber(found.rollNumber);
+        setClassName(`${found.className}-${found.section}`);
+
+        if (autoUpdateRosterMatch && userUid && res.matchConfidence >= 60) {
+          const thumb = await compressToThumb(studentSrc);
+          const up = await upsertTodayStudentMeal({
+            uid: userUid,
+            school,
+            existingRecords: studentMeals,
+            data: {
+              rosterId: found.id,
+              studentName: found.studentName,
+              rollNumber: found.rollNumber,
+              gender: found.gender,
+              age: found.age,
+              className: found.className,
+              section: found.section,
+              gradeGroup: found.gradeGroup,
+              guardianName: found.guardianName,
+              mealItems: res.mealItems.slice(0, 8),
+              hasFilledPlate: res.platesWithFood > 0,
+              visionVerified: true,
+              matchedConfidence: res.matchConfidence,
+              visionNote: res.summary.slice(0, 290),
+              photoThumbUrl: thumb,
+              dateKey: getTodayDateKey(),
+              notes: `Auto-updated by Live Auto-Detect (${res.matchConfidence}% match)`,
+            },
+          });
+          setLastLiveSyncMsg(
+            `${up.action === 'updated' ? 'Updated' : 'Saved'} ${found.studentName} (Roll ${found.rollNumber}) at ${new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}`
+          );
+        }
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Live detection error.';
+      setAnalysisError(msg);
+      setLiveAutoActive(false);
+    } finally {
+      liveInFlightRef.current = false;
+      setLiveScanning(false);
     }
-    setCameraActive(false);
   };
 
-  const handleStartCamera = async () => {
-    setAnalysisError(null);
-    if (!navigator.mediaDevices?.getUserMedia) {
-      setAnalysisError('Camera access is not supported in this browser. Upload a photo instead.');
+  useEffect(() => {
+    if (!liveAutoActive) return;
+    void runLiveIdentifyCycle();
+    const timer = window.setInterval(() => {
+      void runLiveIdentifyCycle();
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [liveAutoActive, roster.length, autoUpdateRosterMatch, userUid, layoutMode]);
+
+  const handleToggleLiveAuto = () => {
+    if (liveAutoActive) {
+      setLiveAutoActive(false);
+      onNotify('info', 'Live auto-detection stopped.');
       return;
     }
+    setLiveAutoActive(true);
+    onNotify(
+      'info',
+      roster.length > 0
+        ? `Live Auto-Detect started against ${roster.length} enrolled student(s).`
+        : 'Live Auto-Detect started (enroll students in Attendance → Enrolled Roster for face matching).'
+    );
+  };
+
+  const stopStream = (which: 'meal' | 'student') => {
+    if (which === 'meal') {
+      mealStreamRef.current?.getTracks().forEach((t) => t.stop());
+      mealStreamRef.current = null;
+      setMealCamActive(false);
+    } else {
+      studentStreamRef.current?.getTracks().forEach((t) => t.stop());
+      studentStreamRef.current = null;
+      setStudentCamActive(false);
+    }
+  };
+
+  const startCamera = async (which: 'meal' | 'student') => {
+    setAnalysisError(null);
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setAnalysisError('Camera access is not supported in this browser. Upload photos instead.');
+      return;
+    }
+    const desiredId = which === 'meal' ? mealDeviceId : studentDeviceId;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: 'environment', width: { ideal: 1280 }, height: { ideal: 720 } },
+      const constraints: MediaStreamConstraints = {
+        video: desiredId
+          ? { deviceId: { exact: desiredId }, width: { ideal: 960 }, height: { ideal: 720 } }
+          : { facingMode: which === 'meal' ? 'environment' : 'user', width: { ideal: 960 }, height: { ideal: 720 } },
         audio: false,
-      });
-      streamRef.current = stream;
-      setCameraActive(true);
-      requestAnimationFrame(() => {
-        if (videoRef.current) {
-          videoRef.current.srcObject = stream;
-          void videoRef.current.play();
-        }
-      });
+      };
+      const stream = await navigator.mediaDevices.getUserMedia(constraints);
+      void refreshDevices();
+      if (which === 'meal') {
+        mealStreamRef.current = stream;
+        setMealCamActive(true);
+        requestAnimationFrame(() => {
+          if (mealVideoRef.current) {
+            mealVideoRef.current.srcObject = stream;
+            void mealVideoRef.current.play();
+          }
+        });
+      } else {
+        studentStreamRef.current = stream;
+        setStudentCamActive(true);
+        requestAnimationFrame(() => {
+          if (studentVideoRef.current) {
+            studentVideoRef.current.srcObject = stream;
+            void studentVideoRef.current.play();
+          }
+        });
+      }
     } catch (err) {
       setAnalysisError(
         err instanceof Error
-          ? `Could not access camera (${err.message}). You can upload a photo or use a sample scene.`
+          ? `Could not open Camera ${which === 'meal' ? '1' : '2'} (${err.message}). Upload a photo or use a preset.`
           : 'Could not access camera.'
       );
     }
   };
 
-  const handleCaptureFrame = () => {
-    const video = videoRef.current;
-    if (!video) return;
+  const grabFrameFromVideo = (video: HTMLVideoElement | null): string | null => {
+    if (!video || video.readyState < 2) return null;
     const canvas = document.createElement('canvas');
     canvas.width = video.videoWidth || 960;
-    canvas.height = video.videoHeight || 540;
+    canvas.height = video.videoHeight || 720;
     const ctx = canvas.getContext('2d');
-    if (!ctx) return;
+    if (!ctx) return null;
     ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.88);
-    setCustomBase64(dataUrl);
-    setCustomMimeType('image/jpeg');
-    setImageUrl(dataUrl);
-    setImageLabel('Live Camera Snapshot');
-    setActivePresetId('camera');
-    setImgFailed(false);
-    setResult(null);
-    setSavedFlag(false);
-    stopCamera();
-    onNotify('info', 'Snapshot captured. Click Run Vision Inspection to analyze.');
+    return canvas.toDataURL('image/jpeg', 0.86);
   };
 
-  const handleSelectPreset = (presetId: string) => {
+  const handleManualSnapshot = (which: 'meal' | 'student') => {
+    const snap = grabFrameFromVideo(which === 'meal' ? mealVideoRef.current : studentVideoRef.current);
+    if (!snap) return;
+    if (which === 'meal') {
+      setMealUrl(snap);
+      setMealLabel('Camera 1 Snapshot');
+      setMealPresetId('camera');
+      setMealImgFailed(false);
+      setMealResult(null);
+      stopStream('meal');
+    } else {
+      setStudentUrl(snap);
+      setStudentLabel('Camera 2 Snapshot');
+      setStudentImgFailed(false);
+      setStudentResult(null);
+      stopStream('student');
+    }
+    setSavedFlag(false);
+  };
+
+  const handleSelectMealPreset = (presetId: string) => {
     const preset = SCENE_PRESETS.find((p) => p.id === presetId);
     if (!preset) return;
-    stopCamera();
-    setActivePresetId(preset.id);
-    setImageUrl(preset.imageUrl);
-    setImageLabel(preset.label);
-    setCustomBase64(null);
-    setCustomMimeType('image/jpeg');
-    setMode(preset.mode);
+    stopStream('meal');
+    setMealPresetId(preset.id);
+    setMealUrl(preset.imageUrl);
+    setMealLabel(preset.label);
     setGradeGroup(preset.gradeGroup);
     setSensors({ ...preset.sensors });
-    setImgFailed(false);
-    setResult(null);
-    setAnalysisError(null);
+    setMealImgFailed(false);
+    setMealResult(null);
     setSavedFlag(false);
+    setAnalysisError(null);
   };
 
-  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleUpload = (which: 'meal' | 'student', e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
     if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
@@ -215,61 +485,113 @@ export function VisionConsole({
       setAnalysisError('Photo must be smaller than 6 MB.');
       return;
     }
-    stopCamera();
+    stopStream(which);
     const reader = new FileReader();
     reader.onloadend = () => {
       const dataUrl = typeof reader.result === 'string' ? reader.result : '';
-      setCustomBase64(dataUrl);
-      setCustomMimeType(file.type);
-      setImageUrl(dataUrl);
-      setImageLabel(file.name.replace(/\.[^.]+$/, '').slice(0, 60));
-      setActivePresetId('upload');
-      setImgFailed(false);
-      setResult(null);
-      setAnalysisError(null);
+      if (which === 'meal') {
+        setMealUrl(dataUrl);
+        setMealLabel(file.name.replace(/\.[^.]+$/, '').slice(0, 60));
+        setMealPresetId('upload');
+        setMealImgFailed(false);
+        setMealResult(null);
+      } else {
+        setStudentUrl(dataUrl);
+        setStudentLabel(file.name.replace(/\.[^.]+$/, '').slice(0, 60));
+        setStudentImgFailed(false);
+        setStudentResult(null);
+      }
       setSavedFlag(false);
+      setAnalysisError(null);
     };
     reader.readAsDataURL(file);
     e.target.value = '';
   };
 
-  const handleRunInspection = async () => {
+  const callInspectApi = async (
+    imageData: { base64: string; mimeType: string },
+    mode: 'meal_quality' | 'student_attendance'
+  ): Promise<VisionInspectionResult> => {
+    const response = await fetch('/api/inspect-meal', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        imageBase64: imageData.base64,
+        mimeType: imageData.mimeType,
+        mode,
+        gradeGroup,
+        sensors,
+      }),
+    });
+    const data = await response.json();
+    if (!response.ok) {
+      throw new Error(data.error || `Inspection failed (HTTP ${response.status}).`);
+    }
+    return data.result as VisionInspectionResult;
+  };
+
+  const handleInspectSimultaneously = async () => {
     setIsAnalyzing(true);
     setAnalysisError(null);
     setSavedFlag(false);
+
     try {
-      const payload = customBase64
-        ? { base64: customBase64, mimeType: customMimeType }
-        : await urlToBase64(imageUrl);
-
-      const response = await fetch('/api/inspect-meal', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          imageBase64: payload.base64,
-          mimeType: payload.mimeType,
-          mode,
-          gradeGroup,
-          sensors,
-        }),
-      });
-
-      const data = await response.json();
-      if (!response.ok) {
-        throw new Error(data.error || `Inspection failed (HTTP ${response.status}).`);
+      // Grab live video frames on the fly without forcing user to stop streams first
+      let activeMealSrc = mealUrl;
+      if (mealCamActive) {
+        const snap = grabFrameFromVideo(mealVideoRef.current);
+        if (snap) {
+          activeMealSrc = snap;
+          setMealUrl(snap);
+          setMealLabel('Cam 1 Live Capture');
+          setMealImgFailed(false);
+        }
       }
-      setResult(data.result as VisionInspectionResult);
-      setShowBoxes(true);
-      onNotify(
-        data.result.status === 'CRITICAL'
-          ? 'error'
-          : data.result.status === 'WARNING'
-          ? 'info'
-          : 'success',
-        `Inspection complete: ${data.result.status} (${data.result.overallScore}/100)`
-      );
+
+      let activeStudentSrc = studentUrl;
+      if (layoutMode === 'dual' && studentCamActive) {
+        const snap = grabFrameFromVideo(studentVideoRef.current);
+        if (snap) {
+          activeStudentSrc = snap;
+          setStudentUrl(snap);
+          setStudentLabel('Cam 2 Live Capture');
+          setStudentImgFailed(false);
+        }
+      }
+
+      if (layoutMode === 'dual') {
+        const [mealPayload, studentPayload] = await Promise.all([
+          urlToBase64(activeMealSrc),
+          urlToBase64(activeStudentSrc),
+        ]);
+        const [mealRes, studentRes] = await Promise.all([
+          callInspectApi(mealPayload, 'meal_quality'),
+          callInspectApi(studentPayload, 'student_attendance'),
+        ]);
+        setMealResult(mealRes);
+        setStudentResult(studentRes);
+        setShowBoxes(true);
+        onNotify(
+          mealRes.status === 'CRITICAL'
+            ? 'error'
+            : mealRes.status === 'WARNING'
+            ? 'info'
+            : 'success',
+          `Both cameras analyzed · Meal ${mealRes.overallScore}/100 · ${studentRes.studentsDetected} student(s) & ${studentRes.platesWithFood} filled plate(s)`
+        );
+      } else {
+        const mealPayload = await urlToBase64(activeMealSrc);
+        const mealRes = await callInspectApi(mealPayload, 'meal_quality');
+        setMealResult(mealRes);
+        setStudentResult(null);
+        setShowBoxes(true);
+        onNotify(
+          mealRes.status === 'CRITICAL' ? 'error' : mealRes.status === 'WARNING' ? 'info' : 'success',
+          `Inspection complete: ${mealRes.status} (${mealRes.overallScore}/100)`
+        );
+      }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Unable to analyze image.';
+      const msg = err instanceof Error ? err.message : 'Unable to analyze camera feeds.';
       setAnalysisError(msg);
       onNotify('error', msg);
     } finally {
@@ -277,38 +599,89 @@ export function VisionConsole({
     }
   };
 
-  const handleSaveInspection = async (forceAlert: boolean) => {
-    if (!result) return;
+  const handleSaveAll = async (forceAlert: boolean) => {
+    if (!mealResult) return;
     if (!userUid) {
       onRequireSignIn();
       return;
     }
     setIsSaving(true);
     try {
+      const studentsDetected = studentResult
+        ? studentResult.studentsDetected
+        : mealResult.studentsDetected;
+      const platesWithFood = studentResult
+        ? studentResult.platesWithFood
+        : mealResult.platesWithFood;
+      const emptyPlates = studentResult ? studentResult.emptyPlates : mealResult.emptyPlates;
+
+      const mergedResult: VisionInspectionResult = {
+        ...mealResult,
+        studentsDetected,
+        platesWithFood,
+        emptyPlates,
+      };
+
       const shouldAlert =
-        forceAlert || (autoSendAlert && (result.status === 'WARNING' || result.status === 'CRITICAL'));
+        forceAlert ||
+        (autoSendAlert && (mealResult.status === 'WARNING' || mealResult.status === 'CRITICAL'));
       const shouldLogAttendance =
-        autoLogAttendance && (result.studentsDetected > 0 || result.platesWithFood > 0);
+        autoLogAttendance && (studentsDetected > 0 || platesWithFood > 0);
+
       const outcome = await saveInspectionBundle({
         uid: userUid,
         school,
-        sourceLabel: imageLabel,
-        mode,
+        sourceLabel: layoutMode === 'dual' ? `${mealLabel} + Cam 2` : mealLabel,
+        mode: 'meal_quality',
         gradeGroup,
         sensors,
-        result,
+        result: mergedResult,
         dispatchAlert: shouldAlert,
         recipientRole,
         recordAttendance: shouldLogAttendance,
-        mealType: result.foodItems.slice(0, 3).join(', ') || 'Mid-Day Meal',
+        mealType: mealResult.foodItems.slice(0, 3).join(', ') || 'Mid-Day Meal',
       });
+
+      const savedParts = ['Inspection saved'];
+      if (outcome.alertId) savedParts.push(`alert sent to ${recipientRole}`);
+      if (outcome.attendanceId) savedParts.push(`${platesWithFood} plate(s) logged`);
+
+      // If user filled in student details in Dual mode, also save the individual student meal photo record!
+      if (layoutMode === 'dual' && studentName.trim() && rollNumber.trim()) {
+        const srcForThumb = studentResult ? studentUrl : mealUrl;
+        const photoThumbUrl = await compressToThumb(srcForThumb);
+        await createStudentMealRecord({
+          uid: userUid,
+          school,
+          data: {
+            rosterId: matchedStudent?.id || '',
+            studentName: studentName.trim(),
+            rollNumber: rollNumber.trim(),
+            gender: matchedStudent?.gender || 'Male',
+            age: matchedStudent?.age ?? 9,
+            className: matchedStudent?.className || className.trim() || 'Class 4',
+            section: matchedStudent?.section || 'A',
+            gradeGroup: matchedStudent?.gradeGroup || gradeGroup,
+            guardianName: matchedStudent?.guardianName || '',
+            mealItems: mealResult.foodItems.slice(0, 8),
+            hasFilledPlate: platesWithFood > 0,
+            visionVerified: true,
+            matchedConfidence: liveIdentify?.matchConfidence ?? 0,
+            visionNote: (studentResult?.mealSummary || mealResult.mealSummary).slice(0, 290),
+            photoThumbUrl,
+            dateKey: getTodayDateKey(),
+            notes: `Dual-camera capture · Meal quality ${mealResult.overallScore}/100`,
+          },
+        });
+        savedParts.push(`student record saved (${studentName.trim()})`);
+        setStudentName('');
+        setRollNumber('');
+      }
+
       setSavedFlag(true);
-      const parts = ['Inspection saved'];
-      if (outcome.alertId) parts.push(`alert sent to ${recipientRole}`);
-      if (outcome.attendanceId) parts.push(`${result.platesWithFood} plate(s) logged to attendance`);
-      onNotify('success', parts.join(' · '));
+      onNotify('success', savedParts.join(' · '));
     } catch (err) {
-      onNotify('error', err instanceof Error ? err.message : 'Failed to save inspection.');
+      onNotify('error', err instanceof Error ? err.message : 'Failed to save capture.');
     } finally {
       setIsSaving(false);
     }
@@ -318,9 +691,11 @@ export function VisionConsole({
     setSensors((prev) => ({ ...prev, [key]: value }));
   };
 
+  const hasAnyResult = Boolean(mealResult || studentResult);
+
   return (
     <div className="space-y-6">
-      {/* Page Title & Active School Context */}
+      {/* Header & Camera Layout Toggle */}
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div>
           <p className="text-xs font-medium text-slate-500">
@@ -333,59 +708,69 @@ export function VisionConsole({
           </h1>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
           <button
             type="button"
-            onClick={() => fileInputRef.current?.click()}
-            className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            onClick={handleToggleLiveAuto}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+              liveAutoActive
+                ? 'bg-red-700 text-white hover:bg-red-800'
+                : 'bg-teal-700 text-white hover:bg-teal-800'
+            }`}
           >
-            <Upload className="w-3.5 h-3.5" />
-            Upload Photo
+            {liveAutoActive ? (
+              <>
+                <Square className="w-3.5 h-3.5 fill-current" />
+                Stop Live Auto-Detect
+              </>
+            ) : (
+              <>
+                <Play className="w-3.5 h-3.5 fill-current" />
+                Start Live Auto-Detect
+              </>
+            )}
           </button>
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept="image/jpeg,image/png,image/webp"
-            onChange={handleFileUpload}
-            className="hidden"
-          />
-          {cameraActive ? (
+
+          <div className="flex items-center gap-1 p-1 bg-slate-200/70 rounded-md">
             <button
               type="button"
-              onClick={stopCamera}
-              className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              onClick={() => setLayoutMode('dual')}
+              className={`px-3 py-1.5 text-xs font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
+                layoutMode === 'dual' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+              }`}
             >
-              <X className="w-3.5 h-3.5" />
-              Close Camera
+              Dual Camera
             </button>
-          ) : (
             <button
               type="button"
-              onClick={handleStartCamera}
-              className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              onClick={() => {
+                stopStream('student');
+                setLayoutMode('single');
+              }}
+              className={`px-3 py-1.5 text-xs font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
+                layoutMode === 'single' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+              }`}
             >
-              <Video className="w-3.5 h-3.5" />
-              Use Camera
+              Single Camera
             </button>
-          )}
+          </div>
         </div>
       </div>
 
-      {/* Main Asymmetric Split Console */}
-      <div className="grid grid-cols-1 lg:grid-cols-[330px_1fr] gap-6 items-start">
-        {/* Left Column: Edge Sensor & Parameter Console */}
+      {/* Main Split Console */}
+      <div className="grid grid-cols-1 lg:grid-cols-[310px_1fr] gap-6 items-start">
+        {/* Left: IoT Sensors & Meal Quality Presets */}
         <aside className="bg-white border border-slate-200 rounded-lg divide-y divide-slate-200">
-          {/* Scene Selector */}
-          <div className="p-4 space-y-2.5">
-            <h2 className="text-xs font-semibold text-slate-900">Camera Feed Preset</h2>
+          <div className="p-4 space-y-2">
+            <h2 className="text-xs font-semibold text-slate-900">Cam 1 Meal Sample Preset</h2>
             <div className="space-y-1.5">
-              {SCENE_PRESETS.map((preset) => {
-                const active = activePresetId === preset.id;
+              {SCENE_PRESETS.slice(0, 2).map((preset) => {
+                const active = mealPresetId === preset.id;
                 return (
                   <button
                     key={preset.id}
                     type="button"
-                    onClick={() => handleSelectPreset(preset.id)}
+                    onClick={() => handleSelectMealPreset(preset.id)}
                     className={`w-full text-left px-3 py-2 rounded-md border transition-colors cursor-pointer ${
                       active
                         ? 'bg-teal-50 border-teal-600 text-teal-950'
@@ -402,69 +787,34 @@ export function VisionConsole({
             </div>
           </div>
 
-          {/* Inspection Mode & Grade Group */}
-          <div className="p-4 space-y-3">
-            <div>
-              <label className="block text-xs font-semibold text-slate-900 mb-1.5">
-                Inspection Mode
-              </label>
-              <div className="grid grid-cols-3 gap-1 p-1 bg-slate-100 rounded-md">
-                {(
-                  [
-                    { id: 'meal_quality', label: 'Meal' },
-                    { id: 'student_attendance', label: 'Plate Count' },
-                    { id: 'kitchen_hygiene', label: 'Hygiene' },
-                  ] as const
-                ).map((item) => (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => setMode(item.id)}
-                    className={`px-2 py-1.5 text-[11px] font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
-                      mode === item.id
-                        ? 'bg-white text-slate-900 shadow-xs'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    {item.label}
-                  </button>
-                ))}
-              </div>
+          <div className="p-4 space-y-2">
+            <label className="block text-xs font-semibold text-slate-900">PM POSHAN Norm</label>
+            <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-md">
+              {(
+                [
+                  { id: 'PRIMARY', label: 'Primary (1–5)' },
+                  { id: 'UPPER_PRIMARY', label: 'Upper (6–8)' },
+                ] as const
+              ).map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setGradeGroup(item.id)}
+                  className={`px-2 py-1.5 text-[11px] font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
+                    gradeGroup === item.id ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  {item.label}
+                </button>
+              ))}
             </div>
-
-            <div>
-              <label className="block text-xs font-semibold text-slate-900 mb-1.5">
-                PM POSHAN Norm
-              </label>
-              <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-md">
-                {(
-                  [
-                    { id: 'PRIMARY', label: 'Primary (1–5)' },
-                    { id: 'UPPER_PRIMARY', label: 'Upper (6–8)' },
-                  ] as const
-                ).map((item) => (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => setGradeGroup(item.id)}
-                    className={`px-2 py-1.5 text-[11px] font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
-                      gradeGroup === item.id
-                        ? 'bg-white text-slate-900 shadow-xs'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    {item.label}
-                  </button>
-                ))}
-              </div>
-              <p className="text-[11px] text-slate-500 mt-1.5 tabular-nums">
-                Target: {nutritionNorm.calories} kcal · {nutritionNorm.proteinG} g protein · ≥ {minWeight} g plate
-              </p>
-            </div>
+            <p className="text-[11px] text-slate-500 tabular-nums">
+              Target: {nutritionNorm.calories} kcal · {nutritionNorm.proteinG} g protein · ≥ {minWeight} g
+            </p>
           </div>
 
-          {/* IoT Sensor Array */}
-          <div className="p-4 space-y-3.5">
+          {/* IoT Sensors */}
+          <div className="p-4 space-y-3">
             <div className="flex items-center justify-between">
               <h2 className="text-xs font-semibold text-slate-900">Edge IoT Sensor Readings</h2>
               <span className="text-[11px] font-mono tabular-nums text-slate-500">
@@ -472,147 +822,72 @@ export function VisionConsole({
               </span>
             </div>
 
-            {/* Temperature */}
             <div className="space-y-1">
               <div className="flex items-center justify-between text-xs">
                 <span className="inline-flex items-center gap-1.5 text-slate-700">
                   <Thermometer className="w-3.5 h-3.5 text-slate-400" />
                   Serving Temp
                 </span>
-                <span
-                  className={`font-mono tabular-nums font-medium ${
-                    sensors.temperatureC < 60 ? 'text-red-700' : 'text-slate-900'
-                  }`}
-                >
+                <span className={`font-mono tabular-nums font-medium ${sensors.temperatureC < 60 ? 'text-red-700' : 'text-slate-900'}`}>
                   {sensors.temperatureC} °C
                 </span>
               </div>
-              <input
-                type="range"
-                min={25}
-                max={90}
-                value={sensors.temperatureC}
-                onChange={(e) => updateSensor('temperatureC', Number(e.target.value))}
-                className="w-full sensor-slider"
-              />
-              {sensors.temperatureC < 60 && (
-                <p className="text-[11px] text-red-700">Below 60°C safe hot-hold norm</p>
-              )}
+              <input type="range" min={25} max={90} value={sensors.temperatureC} onChange={(e) => updateSensor('temperatureC', Number(e.target.value))} className="w-full sensor-slider" />
             </div>
 
-            {/* Spoilage Gas VOC */}
             <div className="space-y-1">
               <div className="flex items-center justify-between text-xs">
                 <span className="inline-flex items-center gap-1.5 text-slate-700">
                   <Wind className="w-3.5 h-3.5 text-slate-400" />
-                  Spoilage VOC (MQ-135)
+                  Spoilage VOC
                 </span>
-                <span
-                  className={`font-mono tabular-nums font-medium ${
-                    sensors.gasVocPpm > 120 ? 'text-red-700' : 'text-slate-900'
-                  }`}
-                >
+                <span className={`font-mono tabular-nums font-medium ${sensors.gasVocPpm > 120 ? 'text-red-700' : 'text-slate-900'}`}>
                   {sensors.gasVocPpm} ppm
                 </span>
               </div>
-              <input
-                type="range"
-                min={10}
-                max={300}
-                value={sensors.gasVocPpm}
-                onChange={(e) => updateSensor('gasVocPpm', Number(e.target.value))}
-                className="w-full sensor-slider"
-              />
-              {sensors.gasVocPpm > 120 && (
-                <p className="text-[11px] text-red-700">Exceeds 120 ppm spoilage threshold</p>
-              )}
+              <input type="range" min={10} max={300} value={sensors.gasVocPpm} onChange={(e) => updateSensor('gasVocPpm', Number(e.target.value))} className="w-full sensor-slider" />
             </div>
 
-            {/* Water TDS */}
             <div className="space-y-1">
               <div className="flex items-center justify-between text-xs">
                 <span className="inline-flex items-center gap-1.5 text-slate-700">
                   <Droplets className="w-3.5 h-3.5 text-slate-400" />
-                  Water TDS Probe
+                  Water TDS
                 </span>
-                <span
-                  className={`font-mono tabular-nums font-medium ${
-                    sensors.waterTdsPpm > 500 ? 'text-amber-700' : 'text-slate-900'
-                  }`}
-                >
+                <span className={`font-mono tabular-nums font-medium ${sensors.waterTdsPpm > 500 ? 'text-amber-700' : 'text-slate-900'}`}>
                   {sensors.waterTdsPpm} ppm
                 </span>
               </div>
-              <input
-                type="range"
-                min={50}
-                max={900}
-                step={5}
-                value={sensors.waterTdsPpm}
-                onChange={(e) => updateSensor('waterTdsPpm', Number(e.target.value))}
-                className="w-full sensor-slider"
-              />
-              {sensors.waterTdsPpm > 500 && (
-                <p className="text-[11px] text-amber-700">Above BIS 500 ppm drinking water limit</p>
-              )}
+              <input type="range" min={50} max={900} step={5} value={sensors.waterTdsPpm} onChange={(e) => updateSensor('waterTdsPpm', Number(e.target.value))} className="w-full sensor-slider" />
             </div>
 
-            {/* Humidity */}
             <div className="space-y-1">
               <div className="flex items-center justify-between text-xs">
                 <span className="inline-flex items-center gap-1.5 text-slate-700">
                   <Droplets className="w-3.5 h-3.5 text-slate-400" />
-                  Kitchen Humidity
+                  Humidity
                 </span>
-                <span
-                  className={`font-mono tabular-nums font-medium ${
-                    sensors.humidityPct > 78 ? 'text-amber-700' : 'text-slate-900'
-                  }`}
-                >
+                <span className={`font-mono tabular-nums font-medium ${sensors.humidityPct > 78 ? 'text-amber-700' : 'text-slate-900'}`}>
                   {sensors.humidityPct} %
                 </span>
               </div>
-              <input
-                type="range"
-                min={20}
-                max={98}
-                value={sensors.humidityPct}
-                onChange={(e) => updateSensor('humidityPct', Number(e.target.value))}
-                className="w-full sensor-slider"
-              />
+              <input type="range" min={20} max={98} value={sensors.humidityPct} onChange={(e) => updateSensor('humidityPct', Number(e.target.value))} className="w-full sensor-slider" />
             </div>
 
-            {/* Plate Weight Load Cell */}
             <div className="space-y-1">
               <div className="flex items-center justify-between text-xs">
                 <span className="inline-flex items-center gap-1.5 text-slate-700">
                   <Scale className="w-3.5 h-3.5 text-slate-400" />
                   Load Cell Weight
                 </span>
-                <span
-                  className={`font-mono tabular-nums font-medium ${
-                    sensors.plateWeightG < minWeight ? 'text-red-700' : 'text-slate-900'
-                  }`}
-                >
+                <span className={`font-mono tabular-nums font-medium ${sensors.plateWeightG < minWeight ? 'text-red-700' : 'text-slate-900'}`}>
                   {sensors.plateWeightG} g
                 </span>
               </div>
-              <input
-                type="range"
-                min={80}
-                max={700}
-                step={5}
-                value={sensors.plateWeightG}
-                onChange={(e) => updateSensor('plateWeightG', Number(e.target.value))}
-                className="w-full sensor-slider"
-              />
-              {sensors.plateWeightG < minWeight && (
-                <p className="text-[11px] text-red-700">Under-weight vs {minWeight} g norm</p>
-              )}
+              <input type="range" min={80} max={700} step={5} value={sensors.plateWeightG} onChange={(e) => updateSensor('plateWeightG', Number(e.target.value))} className="w-full sensor-slider" />
             </div>
 
-            {/* Handwash ultrasonic counter */}
-            <div className="flex items-center justify-between pt-1 border-t border-slate-100 text-xs">
+            <div className="flex items-center justify-between pt-1.5 border-t border-slate-100 text-xs">
               <span className="inline-flex items-center gap-1.5 text-slate-700">
                 <Hand className="w-3.5 h-3.5 text-slate-400" />
                 Handwash Cycles
@@ -632,158 +907,362 @@ export function VisionConsole({
             </div>
           </div>
 
-          {/* Execute Button */}
           <div className="p-4">
             <button
               type="button"
-              disabled={isAnalyzing || cameraActive}
-              onClick={handleRunInspection}
-              className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold text-white bg-teal-700 rounded-md hover:bg-teal-800 disabled:opacity-50 disabled:cursor-not-allowed transition-colors cursor-pointer"
+              disabled={isAnalyzing}
+              onClick={handleInspectSimultaneously}
+              className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold text-white bg-teal-700 rounded-md hover:bg-teal-800 disabled:opacity-50 transition-colors cursor-pointer"
             >
               {isAnalyzing ? (
                 <>
                   <Loader2 className="w-4 h-4 animate-spin" />
-                  Inspecting Frame...
+                  {layoutMode === 'dual' ? 'Inspecting Both...' : 'Inspecting Frame...'}
                 </>
               ) : (
                 <>
                   <ScanSearch className="w-4 h-4" />
-                  Run Vision Inspection
+                  {layoutMode === 'dual' ? 'Capture & Inspect Both' : 'Run Vision Inspection'}
                 </>
               )}
             </button>
-            {cameraActive && (
-              <p className="text-[11px] text-slate-500 text-center mt-2">
-                Capture a snapshot from the camera feed first.
-              </p>
-            )}
           </div>
         </aside>
 
-        {/* Right Column: Main Camera Viewport + Findings + Recent History */}
+        {/* Right: Synchronized Camera Viewport(s) + Unified Findings */}
         <div className="space-y-6 min-w-0">
-          {/* Camera / Image Viewport */}
-          <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-            <div className="px-4 py-2.5 border-b border-slate-200 flex items-center justify-between gap-4">
-              <div className="min-w-0 flex items-center gap-2 text-xs">
-                <Camera className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-                <span className="font-semibold text-slate-900 truncate">{imageLabel}</span>
-                <span className="text-slate-300 hidden sm:inline" aria-hidden="true">·</span>
-                <span className="text-slate-500 hidden sm:inline capitalize whitespace-nowrap">
-                  {mode.replace('_', ' ')}
-                </span>
-              </div>
-              {result && result.detections.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => setShowBoxes((v) => !v)}
-                  className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 cursor-pointer whitespace-nowrap shrink-0"
-                >
-                  {showBoxes ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                  {showBoxes ? 'Hide Boxes' : 'Show Boxes'}
-                </button>
-              )}
+          {/* Control Strip */}
+          {hasAnyResult && (
+            <div className="flex items-center justify-end">
+              <button
+                type="button"
+                onClick={() => setShowBoxes((v) => !v)}
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 cursor-pointer"
+              >
+                {showBoxes ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                {showBoxes ? 'Hide Bounding Boxes' : 'Show Bounding Boxes'}
+              </button>
             </div>
+          )}
 
-            <div className="relative bg-slate-900 aspect-[4/3] max-h-[520px] w-full flex items-center justify-center overflow-hidden">
-              {cameraActive ? (
-                <>
-                  <video
-                    ref={videoRef}
-                    playsInline
-                    muted
-                    className="w-full h-full object-cover"
-                  />
+          {/* Camera Grid */}
+          <div className={layoutMode === 'dual' ? 'grid grid-cols-1 md:grid-cols-2 gap-4 items-stretch' : 'block'}>
+            {/* Camera 1: Overhead Meal Quality */}
+            <section className="bg-white border border-slate-200 rounded-lg overflow-hidden flex flex-col">
+              <div className="px-3.5 py-2.5 border-b border-slate-200 flex items-center justify-between gap-2">
+                <div className="min-w-0 flex items-center gap-2 text-xs">
+                  <Camera className="w-3.5 h-3.5 text-teal-700 shrink-0" />
+                  <span className="font-semibold text-slate-900 whitespace-nowrap">Camera 1 · Meal Plate</span>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
                   <button
                     type="button"
-                    onClick={handleCaptureFrame}
-                    className="absolute bottom-4 left-1/2 -translate-x-1/2 inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold text-white bg-teal-700 rounded-md hover:bg-teal-800 shadow-md cursor-pointer"
+                    onClick={() => mealFileRef.current?.click()}
+                    className="px-2 py-1 text-[11px] font-medium text-slate-700 border border-slate-300 rounded hover:bg-slate-50 cursor-pointer"
                   >
-                    <Camera className="w-4 h-4" />
-                    Capture Frame
+                    <Upload className="w-3 h-3 inline mr-1" />
+                    Upload
                   </button>
-                </>
-              ) : imgFailed ? (
-                <div className="flex flex-col items-center justify-center text-slate-300 p-8 text-center">
-                  <Camera className="w-10 h-10 mb-3 text-slate-500" />
-                  <p className="text-sm font-medium">{imageLabel}</p>
-                  <p className="text-xs text-slate-400 mt-1">Image preview unavailable. Upload another photo.</p>
+                  <input ref={mealFileRef} type="file" accept="image/jpeg,image/png,image/webp" onChange={(e) => handleUpload('meal', e)} className="hidden" />
+                  {mealCamActive ? (
+                    <button
+                      type="button"
+                      onClick={() => stopStream('meal')}
+                      className="px-2 py-1 text-[11px] font-medium text-red-700 border border-red-300 rounded hover:bg-red-50 cursor-pointer"
+                    >
+                      Stop
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => startCamera('meal')}
+                      className="px-2 py-1 text-[11px] font-medium text-slate-700 border border-slate-300 rounded hover:bg-slate-50 cursor-pointer"
+                    >
+                      <Video className="w-3 h-3 inline mr-1" />
+                      Live
+                    </button>
+                  )}
                 </div>
-              ) : (
-                <div className="relative w-full h-full">
-                  <img
-                    src={imageUrl}
-                    alt={imageLabel}
-                    referrerPolicy="no-referrer"
-                    onError={() => setImgFailed(true)}
-                    className="w-full h-full object-cover"
-                  />
+              </div>
 
-                  {/* Bounding box overlays from Gemini Vision */}
-                  {result && showBoxes && result.detections.length > 0 && (
-                    <div className="absolute inset-0 pointer-events-none">
-                      {result.detections.map((det, idx) => {
-                        const [ymin, xmin, ymax, xmax] = det.box_2d;
-                        const top = Math.max(0, Math.min(98, ymin / 10));
-                        const left = Math.max(0, Math.min(98, xmin / 10));
-                        const height = Math.max(3, Math.min(100 - top, (ymax - ymin) / 10));
-                        const width = Math.max(3, Math.min(100 - left, (xmax - xmin) / 10));
-                        const colors = getBoxColor(det.category);
-                        return (
-                          <div
-                            key={`${det.label}-${idx}`}
-                            style={{
-                              top: `${top}%`,
-                              left: `${left}%`,
-                              width: `${width}%`,
-                              height: `${height}%`,
-                              borderColor: colors.stroke,
-                            }}
-                            className="absolute border-2 rounded-[2px]"
-                          >
-                            <span
-                              style={{ backgroundColor: colors.bg, color: colors.text }}
-                              className="absolute -top-5 left-0 px-1.5 py-0.5 text-[10px] font-medium font-mono leading-none whitespace-nowrap rounded-t-[2px]"
-                            >
-                              {det.label}
-                            </span>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-
-                  {isAnalyzing && (
-                    <div className="absolute inset-0 bg-slate-950/55 flex flex-col items-center justify-center text-white">
-                      <Loader2 className="w-8 h-8 animate-spin mb-2" />
-                      <p className="text-sm font-medium">Analyzing meal quality, hygiene &amp; plates...</p>
-                    </div>
-                  )}
+              {videoDevices.length > 1 && (
+                <div className="px-3.5 py-1.5 bg-slate-50 border-b border-slate-100">
+                  <select
+                    aria-label="Camera 1 device"
+                    value={mealDeviceId}
+                    onChange={(e) => setMealDeviceId(e.target.value)}
+                    className="w-full text-[11px] bg-white border border-slate-300 rounded px-2 py-1 text-slate-700"
+                  >
+                    {videoDevices.map((d, idx) => (
+                      <option key={d.deviceId} value={d.deviceId}>
+                        {d.label || `Webcam ${idx + 1}`}
+                      </option>
+                    ))}
+                  </select>
                 </div>
               )}
-            </div>
 
-            {analysisError && (
-              <div className="px-4 py-3 bg-red-50 border-t border-red-200 text-xs text-red-800 flex items-start gap-2">
-                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-                <span>{analysisError}</span>
+              <div className={`relative bg-slate-900 ${layoutMode === 'dual' ? 'aspect-[4/3]' : 'aspect-[4/3] max-h-[500px]'} w-full flex items-center justify-center overflow-hidden`}>
+                {mealCamActive ? (
+                  <>
+                    <video ref={mealVideoRef} playsInline muted className="w-full h-full object-cover" />
+                    <button
+                      type="button"
+                      onClick={() => handleManualSnapshot('meal')}
+                      className="absolute bottom-3 left-1/2 -translate-x-1/2 px-3 py-1.5 text-xs font-semibold text-white bg-teal-700 rounded hover:bg-teal-800 shadow cursor-pointer whitespace-nowrap"
+                    >
+                      Freeze Frame
+                    </button>
+                  </>
+                ) : mealImgFailed ? (
+                  <div className="text-slate-300 text-xs text-center p-6">Image unavailable</div>
+                ) : (
+                  <div className="relative w-full h-full">
+                    <img
+                      src={mealUrl}
+                      alt={mealLabel}
+                      referrerPolicy="no-referrer"
+                      onError={() => setMealImgFailed(true)}
+                      className="w-full h-full object-cover"
+                    />
+                    {mealResult && showBoxes && mealResult.detections.length > 0 && (
+                      <DetectionOverlays detections={mealResult.detections} />
+                    )}
+                    {isAnalyzing && (
+                      <div className="absolute inset-0 bg-slate-950/55 flex flex-col items-center justify-center text-white">
+                        <Loader2 className="w-6 h-6 animate-spin mb-1.5" />
+                        <span className="text-xs font-medium">Checking meal quality...</span>
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
-            )}
-          </section>
 
-          {/* Inspection Findings */}
-          {result ? (
+              <div className="px-3.5 py-2 border-t border-slate-100 flex items-center justify-between text-[11px] text-slate-600 mt-auto">
+                <span className="truncate">{mealLabel}</span>
+                {mealResult && (
+                  <span
+                    className={`font-mono font-semibold whitespace-nowrap ml-2 ${
+                      mealResult.status === 'PASS'
+                        ? 'text-emerald-700'
+                        : mealResult.status === 'WARNING'
+                        ? 'text-amber-700'
+                        : 'text-red-700'
+                    }`}
+                  >
+                    {mealResult.status} · {mealResult.overallScore}/100
+                  </span>
+                )}
+              </div>
+            </section>
+
+            {/* Camera 2: Student Holding Plate */}
+            {layoutMode === 'dual' && (
+              <section className="bg-white border border-slate-200 rounded-lg overflow-hidden flex flex-col">
+                <div className="px-3.5 py-2.5 border-b border-slate-200 flex items-center justify-between gap-2">
+                  <div className="min-w-0 flex items-center gap-2 text-xs">
+                    <Camera className="w-3.5 h-3.5 text-blue-700 shrink-0" />
+                    <span className="font-semibold text-slate-900 whitespace-nowrap">Camera 2 · Student &amp; Plate</span>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => studentFileRef.current?.click()}
+                      className="px-2 py-1 text-[11px] font-medium text-slate-700 border border-slate-300 rounded hover:bg-slate-50 cursor-pointer"
+                    >
+                      <Upload className="w-3 h-3 inline mr-1" />
+                      Upload
+                    </button>
+                    <input ref={studentFileRef} type="file" accept="image/jpeg,image/png,image/webp" onChange={(e) => handleUpload('student', e)} className="hidden" />
+                    {studentCamActive ? (
+                      <button
+                        type="button"
+                        onClick={() => stopStream('student')}
+                        className="px-2 py-1 text-[11px] font-medium text-red-700 border border-red-300 rounded hover:bg-red-50 cursor-pointer"
+                      >
+                        Stop
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => startCamera('student')}
+                        className="px-2 py-1 text-[11px] font-medium text-slate-700 border border-slate-300 rounded hover:bg-slate-50 cursor-pointer"
+                      >
+                        <Video className="w-3 h-3 inline mr-1" />
+                        Live
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {videoDevices.length > 1 && (
+                  <div className="px-3.5 py-1.5 bg-slate-50 border-b border-slate-100">
+                    <select
+                      aria-label="Camera 2 device"
+                      value={studentDeviceId}
+                      onChange={(e) => setStudentDeviceId(e.target.value)}
+                      className="w-full text-[11px] bg-white border border-slate-300 rounded px-2 py-1 text-slate-700"
+                    >
+                      {videoDevices.map((d, idx) => (
+                        <option key={d.deviceId} value={d.deviceId}>
+                          {d.label || `Webcam ${idx + 1}`}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
+                <div className="relative bg-slate-900 aspect-[4/3] w-full flex items-center justify-center overflow-hidden">
+                  {studentCamActive ? (
+                    <>
+                      <video ref={studentVideoRef} playsInline muted className="w-full h-full object-cover" />
+                      <button
+                        type="button"
+                        onClick={() => handleManualSnapshot('student')}
+                        className="absolute bottom-3 left-1/2 -translate-x-1/2 px-3 py-1.5 text-xs font-semibold text-white bg-blue-700 rounded hover:bg-blue-800 shadow cursor-pointer whitespace-nowrap"
+                      >
+                        Freeze Frame
+                      </button>
+                    </>
+                  ) : studentImgFailed ? (
+                    <div className="text-slate-300 text-xs text-center p-6">Image unavailable</div>
+                  ) : (
+                    <div className="relative w-full h-full">
+                      <img
+                        src={studentUrl}
+                        alt={studentLabel}
+                        referrerPolicy="no-referrer"
+                        onError={() => setStudentImgFailed(true)}
+                        className="w-full h-full object-cover"
+                      />
+                      {studentResult && showBoxes && studentResult.detections.length > 0 && (
+                        <DetectionOverlays detections={studentResult.detections} />
+                      )}
+                      {isAnalyzing && (
+                        <div className="absolute inset-0 bg-slate-950/55 flex flex-col items-center justify-center text-white">
+                          <Loader2 className="w-6 h-6 animate-spin mb-1.5" />
+                          <span className="text-xs font-medium">Counting students &amp; plates...</span>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                <div className="px-3.5 py-2 border-t border-slate-100 flex items-center justify-between text-[11px] text-slate-600 mt-auto">
+                  <span className="truncate">{studentLabel}</span>
+                  {studentResult && (
+                    <span className="font-mono font-semibold text-blue-800 whitespace-nowrap ml-2">
+                      {studentResult.studentsDetected} students · {studentResult.platesWithFood} filled
+                    </span>
+                  )}
+                </div>
+              </section>
+            )}
+          </div>
+
+          {analysisError && (
+            <div className="px-4 py-3 bg-red-50 border border-red-200 rounded-md text-xs text-red-800 flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>{analysisError}</span>
+            </div>
+          )}
+
+          {/* Live Auto-Detect Matched Student & Meal Card */}
+          {(liveAutoActive || liveIdentify) && (
+            <section className="bg-white border border-slate-200 rounded-lg p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-semibold text-slate-900">
+                  <UserCheck className="w-4 h-4 text-teal-700" />
+                  <span>
+                    {liveScanning
+                      ? 'Scanning live camera against enrolled roster...'
+                      : matchedStudent
+                      ? `Identified: ${matchedStudent.studentName} (${liveIdentify?.matchConfidence ?? 0}% match)`
+                      : 'Live Student & Meal Detection Active'}
+                  </span>
+                </div>
+                <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={autoUpdateRosterMatch}
+                    onChange={(e) => setAutoUpdateRosterMatch(e.target.checked)}
+                    className="rounded border-slate-300 text-teal-700"
+                  />
+                  Auto-update daily meal record
+                </label>
+              </div>
+
+              {matchedStudent && liveIdentify ? (
+                <div className="grid grid-cols-1 sm:grid-cols-[88px_1fr] gap-4 items-center pt-2 border-t border-slate-100">
+                  <div className="w-22 h-22 rounded-md overflow-hidden bg-slate-100 border border-slate-200 shrink-0">
+                    {matchedStudent.photoThumbUrl ? (
+                      <img
+                        src={matchedStudent.photoThumbUrl}
+                        alt={matchedStudent.studentName}
+                        referrerPolicy="no-referrer"
+                        className="w-full h-full object-cover"
+                      />
+                    ) : null}
+                  </div>
+                  <div className="space-y-1.5 text-xs">
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                      <span className="text-base font-semibold text-slate-900">{matchedStudent.studentName}</span>
+                      <span className="font-mono text-teal-800 font-semibold">Roll {matchedStudent.rollNumber}</span>
+                      <span className="text-slate-600">{matchedStudent.gender} · Age {matchedStudent.age}</span>
+                      <span className="text-slate-700 font-medium">
+                        {matchedStudent.className} - Sec {matchedStudent.section}
+                      </span>
+                    </div>
+                    <p className="text-slate-600">
+                      {matchedStudent.guardianName ? `Guardian: ${matchedStudent.guardianName} · ` : ''}
+                      Meal carried:{' '}
+                      <span className="font-semibold text-slate-900">
+                        {liveIdentify.mealItems.length > 0 ? liveIdentify.mealItems.join(', ') : 'Detecting...'}
+                      </span>
+                      {' · '}
+                      <span className={liveIdentify.platesWithFood > 0 ? 'text-emerald-700 font-medium' : 'text-amber-700 font-medium'}>
+                        {liveIdentify.platesWithFood > 0 ? 'Filled plate confirmed' : 'No filled plate'}
+                      </span>
+                    </p>
+                    <p className="text-[11px] text-slate-500">
+                      {liveIdentify.matchReason}
+                      {lastLiveSyncMsg ? ` · ${lastLiveSyncMsg}` : ''}
+                    </p>
+                  </div>
+                </div>
+              ) : liveIdentify ? (
+                <div className="pt-2 border-t border-slate-100 text-xs text-slate-600 space-y-1">
+                  <p>
+                    <strong className="text-slate-800">Meal detected:</strong>{' '}
+                    {liveIdentify.mealItems.length > 0 ? liveIdentify.mealItems.join(', ') : 'None visible'}
+                    {' · '}
+                    <span className="font-mono">{liveIdentify.studentsDetected} student(s)</span>
+                    {' · '}
+                    <span className="font-mono">{liveIdentify.platesWithFood} filled plate(s)</span>
+                    {' · '}
+                    <span>Score {liveIdentify.mealQualityScore}/100 ({liveIdentify.mealStatus})</span>
+                  </p>
+                  <p className="text-[11px] text-slate-500">
+                    {liveIdentify.matchReason}{' '}
+                    {roster.length === 0 && 'Enroll students under Attendance → Enrolled Roster to enable face matching.'}
+                  </p>
+                </div>
+              ) : null}
+            </section>
+          )}
+
+          {/* Unified Inspection Findings & Combined Save */}
+          {mealResult ? (
             <section className="bg-white border border-slate-200 rounded-lg divide-y divide-slate-200">
-              {/* Top Summary */}
               <div className="p-5 flex flex-col md:flex-row md:items-start justify-between gap-4">
                 <div className="space-y-1.5 max-w-2xl">
-                  <div className="flex items-center gap-2 text-xs font-semibold">
-                    {result.status === 'PASS' ? (
+                  <div className="flex flex-wrap items-center gap-2 text-xs font-semibold">
+                    {mealResult.status === 'PASS' ? (
                       <span className="inline-flex items-center gap-1.5 text-emerald-700">
                         <CheckCircle2 className="w-4 h-4" />
-                        Compliant — Pass
+                        Meal Compliant — Pass
                       </span>
-                    ) : result.status === 'WARNING' ? (
+                    ) : mealResult.status === 'WARNING' ? (
                       <span className="inline-flex items-center gap-1.5 text-amber-700">
                         <AlertTriangle className="w-4 h-4" />
                         Warning — Review Needed
@@ -791,105 +1270,134 @@ export function VisionConsole({
                     ) : (
                       <span className="inline-flex items-center gap-1.5 text-red-700">
                         <ShieldAlert className="w-4 h-4" />
-                        Critical — District Alert Recommended
+                        Critical — Alert District Desk
                       </span>
                     )}
                     <span className="text-slate-300" aria-hidden="true">·</span>
                     <span className="font-mono text-slate-600">
-                      Portion: {result.portionCompliance.replace('_', ' ')}
+                      Portion: {mealResult.portionCompliance.replace('_', ' ')}
                     </span>
                   </div>
-                  <p className="text-sm text-slate-800 leading-relaxed">{result.mealSummary}</p>
+                  <p className="text-sm text-slate-800 leading-relaxed">{mealResult.mealSummary}</p>
+                  {studentResult && (
+                    <p className="text-xs text-blue-900 bg-blue-50 border border-blue-200 rounded px-3 py-1.5 inline-block mt-1">
+                      Cam 2 Attendance: {studentResult.mealSummary}
+                    </p>
+                  )}
                 </div>
 
-                <div className="flex items-center gap-6 shrink-0 border-t md:border-t-0 pt-3 md:pt-0 border-slate-100">
+                <div className="flex items-center gap-6 shrink-0">
                   <div>
-                    <div className="text-[11px] text-slate-500">Quality Score</div>
+                    <div className="text-[11px] text-slate-500">Quality</div>
                     <div className="text-2xl font-mono font-semibold tabular-nums text-slate-900">
-                      {result.overallScore}
+                      {mealResult.overallScore}
                       <span className="text-xs font-normal text-slate-400 ml-0.5">/100</span>
                     </div>
                   </div>
                   <div>
-                    <div className="text-[11px] text-slate-500">Hygiene Score</div>
+                    <div className="text-[11px] text-slate-500">Hygiene</div>
                     <div className="text-2xl font-mono font-semibold tabular-nums text-slate-900">
-                      {result.hygieneScore}
+                      {mealResult.hygieneScore}
                       <span className="text-xs font-normal text-slate-400 ml-0.5">/100</span>
                     </div>
                   </div>
                 </div>
               </div>
 
-              {/* Compact Metric Strip */}
+              {/* Compact Dual Metric Strip */}
               <div className="grid grid-cols-2 sm:grid-cols-4 divide-x divide-y sm:divide-y-0 divide-slate-200 bg-slate-50/70">
                 <div className="p-4">
-                  <div className="text-[11px] text-slate-500">Estimated Energy</div>
+                  <div className="text-[11px] text-slate-500">Energy (Cam 1)</div>
                   <div className="text-lg font-mono font-semibold tabular-nums text-slate-900 mt-0.5">
-                    {result.caloriesEstimate} <span className="text-xs font-normal text-slate-500">kcal</span>
+                    {mealResult.caloriesEstimate} <span className="text-xs font-normal text-slate-500">kcal</span>
                   </div>
-                  <div className="text-[11px] text-slate-500 tabular-nums">Norm ≥ {nutritionNorm.calories} kcal</div>
+                  <div className="text-[11px] text-slate-500 tabular-nums">Norm ≥ {nutritionNorm.calories}</div>
                 </div>
                 <div className="p-4">
-                  <div className="text-[11px] text-slate-500">Estimated Protein</div>
+                  <div className="text-[11px] text-slate-500">Protein (Cam 1)</div>
                   <div className="text-lg font-mono font-semibold tabular-nums text-slate-900 mt-0.5">
-                    {result.proteinEstimateG.toFixed(1)} <span className="text-xs font-normal text-slate-500">g</span>
+                    {mealResult.proteinEstimateG.toFixed(1)} <span className="text-xs font-normal text-slate-500">g</span>
                   </div>
                   <div className="text-[11px] text-slate-500 tabular-nums">Norm ≥ {nutritionNorm.proteinG} g</div>
                 </div>
                 <div className="p-4">
-                  <div className="text-[11px] text-slate-500">Students Detected</div>
-                  <div className="text-lg font-mono font-semibold tabular-nums text-slate-900 mt-0.5">
-                    {result.studentsDetected}
+                  <div className="text-[11px] text-slate-500">Students (Cam 2)</div>
+                  <div className="text-lg font-mono font-semibold tabular-nums text-blue-800 mt-0.5">
+                    {studentResult ? studentResult.studentsDetected : mealResult.studentsDetected}
                   </div>
-                  <div className="text-[11px] text-slate-500">Auto-count in frame</div>
+                  <div className="text-[11px] text-slate-500">Detected in queue</div>
                 </div>
                 <div className="p-4">
                   <div className="text-[11px] text-slate-500">Filled / Empty Plates</div>
-                  <div className="text-lg font-mono font-semibold tabular-nums text-slate-900 mt-0.5">
-                    {result.platesWithFood} <span className="text-xs font-normal text-slate-400">/ {result.emptyPlates}</span>
+                  <div className="text-lg font-mono font-semibold tabular-nums text-emerald-800 mt-0.5">
+                    {studentResult ? studentResult.platesWithFood : mealResult.platesWithFood}{' '}
+                    <span className="text-xs font-normal text-slate-400">
+                      / {studentResult ? studentResult.emptyPlates : mealResult.emptyPlates}
+                    </span>
                   </div>
                   <div className="text-[11px] text-slate-500">Attendance eligible</div>
                 </div>
               </div>
 
-              {/* Detail Grid */}
-              <div className="p-5 grid grid-cols-1 md:grid-cols-2 gap-6 text-xs">
-                <div className="space-y-3">
-                  <div>
-                    <h3 className="font-semibold text-slate-900 mb-1">Food Items Detected</h3>
-                    <p className="text-slate-700 leading-relaxed">
-                      {result.foodItems.length > 0 ? result.foodItems.join(' · ') : 'No meal items clearly visible.'}
-                    </p>
-                  </div>
-                  <div>
-                    <h3 className="font-semibold text-slate-900 mb-1">Recommended Action</h3>
-                    <p className="text-slate-700 leading-relaxed">{result.recommendedAction}</p>
-                  </div>
+              {/* Food Items & Hygiene Notes */}
+              <div className="p-5 grid grid-cols-1 md:grid-cols-2 gap-5 text-xs">
+                <div>
+                  <h3 className="font-semibold text-slate-900 mb-1">Detected Meal Items (Cam 1)</h3>
+                  <p className="text-slate-700 leading-relaxed">
+                    {mealResult.foodItems.length > 0 ? mealResult.foodItems.join(' · ') : 'No food items detected.'}
+                  </p>
+                  <p className="text-slate-600 mt-2">
+                    <span className="font-semibold text-slate-800">Action:</span> {mealResult.recommendedAction}
+                  </p>
                 </div>
-
-                <div className="space-y-3">
-                  <div>
-                    <h3 className="font-semibold text-slate-900 mb-1">Hygiene Observations</h3>
-                    {result.hygieneIssues.length > 0 ? (
-                      <ul className="space-y-1 text-red-700">
-                        {result.hygieneIssues.map((issue, idx) => (
-                          <li key={idx} className="flex items-start gap-1.5">
-                            <span aria-hidden="true" className="mt-0.5">•</span>
-                            <span>{issue}</span>
-                          </li>
-                        ))}
-                      </ul>
-                    ) : (
-                      <p className="text-emerald-700">No hygiene risks detected in this inspection.</p>
-                    )}
-                    {result.hygienePositives.length > 0 && (
-                      <p className="text-slate-600 mt-2">
-                        Positives: {result.hygienePositives.join(' · ')}
-                      </p>
-                    )}
-                  </div>
+                <div>
+                  <h3 className="font-semibold text-slate-900 mb-1">Hygiene Observations</h3>
+                  {mealResult.hygieneIssues.length > 0 ? (
+                    <ul className="space-y-1 text-red-700">
+                      {mealResult.hygieneIssues.map((issue, idx) => (
+                        <li key={idx}>• {issue}</li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <p className="text-emerald-700">No hygiene risks detected in this inspection.</p>
+                  )}
                 </div>
               </div>
+
+              {/* Optional inline student details when in Dual mode */}
+              {layoutMode === 'dual' && (
+                <div className="px-5 py-4 bg-slate-50/50 space-y-2">
+                  <div className="text-xs font-semibold text-slate-900">
+                    Link Student Taking This Meal (optional — also saves Cam 2 photo to Student Plate Records)
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <input
+                      type="text"
+                      maxLength={100}
+                      value={studentName}
+                      onChange={(e) => setStudentName(e.target.value)}
+                      placeholder="Student full name"
+                      className="text-xs bg-white border border-slate-300 rounded-md px-3 py-1.5"
+                    />
+                    <input
+                      type="text"
+                      maxLength={32}
+                      value={rollNumber}
+                      onChange={(e) => setRollNumber(e.target.value)}
+                      placeholder="Roll number"
+                      className="text-xs font-mono bg-white border border-slate-300 rounded-md px-3 py-1.5"
+                    />
+                    <input
+                      type="text"
+                      maxLength={32}
+                      value={className}
+                      onChange={(e) => setClassName(e.target.value)}
+                      placeholder="Class (e.g. Class 4-A)"
+                      className="text-xs bg-white border border-slate-300 rounded-md px-3 py-1.5"
+                    />
+                  </div>
+                </div>
+              )}
 
               {/* Save / Alert Dispatch Bar */}
               <div className="p-4 bg-slate-50 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -899,7 +1407,7 @@ export function VisionConsole({
                       type="checkbox"
                       checked={autoSendAlert}
                       onChange={(e) => setAutoSendAlert(e.target.checked)}
-                      className="rounded border-slate-300 text-teal-700 focus:ring-teal-600"
+                      className="rounded border-slate-300 text-teal-700"
                     />
                     Auto-alert on Warning/Critical
                   </label>
@@ -908,9 +1416,9 @@ export function VisionConsole({
                       type="checkbox"
                       checked={autoLogAttendance}
                       onChange={(e) => setAutoLogAttendance(e.target.checked)}
-                      className="rounded border-slate-300 text-teal-700 focus:ring-teal-600"
+                      className="rounded border-slate-300 text-teal-700"
                     />
-                    Log plate count to Attendance
+                    Log plate count
                   </label>
                   <select
                     value={recipientRole}
@@ -930,8 +1438,8 @@ export function VisionConsole({
                   <button
                     type="button"
                     disabled={isSaving}
-                    onClick={() => handleSaveInspection(true)}
-                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-red-700 bg-white border border-red-300 rounded-md hover:bg-red-50 transition-colors cursor-pointer whitespace-nowrap"
+                    onClick={() => handleSaveAll(true)}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-red-700 bg-white border border-red-300 rounded-md hover:bg-red-50 cursor-pointer whitespace-nowrap"
                   >
                     <Send className="w-3.5 h-3.5" />
                     Send District Alert
@@ -939,8 +1447,8 @@ export function VisionConsole({
                   <button
                     type="button"
                     disabled={isSaving || savedFlag}
-                    onClick={() => handleSaveInspection(false)}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-teal-700 rounded-md hover:bg-teal-800 disabled:opacity-60 transition-colors cursor-pointer whitespace-nowrap"
+                    onClick={() => handleSaveAll(false)}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-teal-700 rounded-md hover:bg-teal-800 disabled:opacity-60 cursor-pointer whitespace-nowrap"
                   >
                     {isSaving ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -949,7 +1457,7 @@ export function VisionConsole({
                     ) : (
                       <Save className="w-3.5 h-3.5" />
                     )}
-                    {savedFlag ? 'Saved to Cloud' : 'Save Inspection'}
+                    {savedFlag ? 'Saved' : layoutMode === 'dual' ? 'Save Both' : 'Save Inspection'}
                   </button>
                 </div>
               </div>
@@ -957,24 +1465,28 @@ export function VisionConsole({
           ) : (
             <section className="bg-white border border-slate-200 rounded-lg p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div>
-                <h2 className="text-sm font-semibold text-slate-900">Ready to inspect</h2>
+                <h2 className="text-sm font-semibold text-slate-900">
+                  {layoutMode === 'dual' ? 'Two cameras ready simultaneously' : 'Single camera ready'}
+                </h2>
                 <p className="text-xs text-slate-600 mt-1">
-                  Adjust IoT sensor thresholds or switch between the school thali, flagged meal, and student plate line scenes, then run computer vision analysis.
+                  {layoutMode === 'dual'
+                    ? 'Camera 1 inspects the meal plate quality while Camera 2 counts students holding filled plates at the exact same time.'
+                    : 'Click Inspect Now to analyze the current camera frame alongside live IoT sensor readings.'}
                 </p>
               </div>
               <button
                 type="button"
-                disabled={isAnalyzing || cameraActive}
-                onClick={handleRunInspection}
+                disabled={isAnalyzing}
+                onClick={handleInspectSimultaneously}
                 className="inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-teal-700 rounded-md hover:bg-teal-800 disabled:opacity-50 cursor-pointer whitespace-nowrap shrink-0"
               >
                 <ScanSearch className="w-3.5 h-3.5" />
-                Inspect Now
+                {layoutMode === 'dual' ? 'Inspect Both Now' : 'Inspect Now'}
               </button>
             </section>
           )}
 
-          {/* Recent Saved Inspections Table */}
+          {/* Recent Saved Inspections */}
           {recentInspections.length > 0 && (
             <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
               <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between">

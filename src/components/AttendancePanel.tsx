@@ -7,12 +7,22 @@ import {
   formatTimestamp,
   getTodayDateKey,
 } from '../lib/firestoreService';
-import type { AttendanceLogRecord, GradeGroup, SchoolRecord } from '../types/poshan';
+import { StudentPlateCapture } from './StudentPlateCapture';
+import { StudentRosterPanel } from './StudentRosterPanel';
+import type {
+  AttendanceLogRecord,
+  GradeGroup,
+  SchoolRecord,
+  StudentMealRecord,
+  StudentRosterRecord,
+} from '../types/poshan';
 
 interface AttendancePanelProps {
   userUid: string | null;
   school: SchoolRecord | null;
   logs: AttendanceLogRecord[];
+  studentMeals: StudentMealRecord[];
+  roster: StudentRosterRecord[];
   onRequireSignIn: () => void;
   onNotify: (tone: 'success' | 'error' | 'info', msg: string) => void;
 }
@@ -21,9 +31,12 @@ export function AttendancePanel({
   userUid,
   school,
   logs,
+  studentMeals,
+  roster,
   onRequireSignIn,
   onNotify,
 }: AttendancePanelProps) {
+  const [subView, setSubView] = useState<'students' | 'roster' | 'batches'>('students');
   const [showForm, setShowForm] = useState(false);
   const [gradeGroup, setGradeGroup] = useState<GradeGroup>('PRIMARY');
   const [studentsDetected, setStudentsDetected] = useState(24);
@@ -129,8 +142,43 @@ export function AttendancePanel({
             Student Plate Attendance Tracker
           </h1>
         </div>
-        <div className="flex items-center gap-2 shrink-0">
-          {logs.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1 p-1 bg-slate-200/70 rounded-md">
+            <button
+              type="button"
+              onClick={() => setSubView('students')}
+              className={`px-3 py-1.5 text-xs font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
+                subView === 'students'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Student Plate Records ({studentMeals.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setSubView('roster')}
+              className={`px-3 py-1.5 text-xs font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
+                subView === 'roster'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Enrolled Roster ({roster.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setSubView('batches')}
+              className={`px-3 py-1.5 text-xs font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
+                subView === 'batches'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Class Batches ({logs.length})
+            </button>
+          </div>
+          {subView === 'batches' && logs.length > 0 && (
             <button
               type="button"
               onClick={handleExportCsv}
@@ -140,16 +188,37 @@ export function AttendancePanel({
               Export CSV
             </button>
           )}
-          <button
-            type="button"
-            onClick={() => (userUid ? setShowForm((v) => !v) : onRequireSignIn())}
-            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-teal-700 rounded-md hover:bg-teal-800 cursor-pointer whitespace-nowrap"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            {showForm ? 'Close Form' : 'Log Serving Batch'}
-          </button>
+          {subView === 'batches' && (
+            <button
+              type="button"
+              onClick={() => (userUid ? setShowForm((v) => !v) : onRequireSignIn())}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-teal-700 rounded-md hover:bg-teal-800 cursor-pointer whitespace-nowrap"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              {showForm ? 'Close Form' : 'Log Serving Batch'}
+            </button>
+          )}
         </div>
       </div>
+
+      {subView === 'students' ? (
+        <StudentPlateCapture
+          userUid={userUid}
+          school={school}
+          records={studentMeals}
+          onRequireSignIn={onRequireSignIn}
+          onNotify={onNotify}
+        />
+      ) : subView === 'roster' ? (
+        <StudentRosterPanel
+          userUid={userUid}
+          school={school}
+          roster={roster}
+          onRequireSignIn={onRequireSignIn}
+          onNotify={onNotify}
+        />
+      ) : (
+        <>
 
       {/* KPI Strip */}
       <div className="grid grid-cols-2 lg:grid-cols-4 bg-white border border-slate-200 rounded-lg divide-x divide-y lg:divide-y-0 divide-slate-200">
@@ -426,6 +495,8 @@ export function AttendancePanel({
           </div>
         )}
       </section>
+        </>
+      )}
     </div>
   );
 }

@@ -183,6 +183,74 @@ service cloud.firestore {
         data.createdAt is timestamp;
     }
 
+    function isValidStudentRoster(data) {
+      return data.keys().hasAll([
+          'schoolId', 'schoolName', 'ownerId', 'studentName', 'rollNumber', 'gender',
+          'age', 'className', 'section', 'gradeGroup', 'guardianName', 'photoThumbUrl',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'schoolId', 'schoolName', 'ownerId', 'studentName', 'rollNumber', 'gender',
+          'age', 'className', 'section', 'gradeGroup', 'guardianName', 'photoThumbUrl',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.schoolId) &&
+        isValidString(data.schoolName, 2, 140) &&
+        isValidId(data.ownerId) &&
+        isValidString(data.studentName, 1, 100) &&
+        isValidString(data.rollNumber, 1, 32) &&
+        data.gender in ['Male', 'Female', 'Other'] &&
+        isValidIntRange(data.age, 0, 25) &&
+        isValidString(data.className, 1, 32) &&
+        isValidString(data.section, 1, 16) &&
+        data.gradeGroup in ['PRIMARY', 'UPPER_PRIMARY'] &&
+        isValidString(data.guardianName, 0, 100) &&
+        data.photoThumbUrl is string &&
+        data.photoThumbUrl.size() <= 60000 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidStudentMeal(data) {
+      return data.keys().hasAll([
+          'schoolId', 'schoolName', 'ownerId', 'rosterId', 'studentName', 'rollNumber',
+          'gender', 'age', 'className', 'section', 'gradeGroup', 'guardianName',
+          'mealItems', 'hasFilledPlate', 'visionVerified', 'matchedConfidence',
+          'visionNote', 'photoThumbUrl', 'dateKey', 'notes', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'schoolId', 'schoolName', 'ownerId', 'rosterId', 'studentName', 'rollNumber',
+          'gender', 'age', 'className', 'section', 'gradeGroup', 'guardianName',
+          'mealItems', 'hasFilledPlate', 'visionVerified', 'matchedConfidence',
+          'visionNote', 'photoThumbUrl', 'dateKey', 'notes', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.schoolId) &&
+        isValidString(data.schoolName, 2, 140) &&
+        isValidId(data.ownerId) &&
+        isValidString(data.rosterId, 0, 128) &&
+        isValidString(data.studentName, 1, 100) &&
+        isValidString(data.rollNumber, 1, 32) &&
+        data.gender in ['Male', 'Female', 'Other'] &&
+        isValidIntRange(data.age, 0, 25) &&
+        isValidString(data.className, 1, 32) &&
+        isValidString(data.section, 1, 16) &&
+        data.gradeGroup in ['PRIMARY', 'UPPER_PRIMARY'] &&
+        isValidString(data.guardianName, 0, 100) &&
+        isValidBoundedStringList(data.mealItems, 8) &&
+        data.hasFilledPlate is bool &&
+        data.visionVerified is bool &&
+        isValidIntRange(data.matchedConfidence, 0, 100) &&
+        isValidString(data.visionNote, 0, 300) &&
+        data.photoThumbUrl is string &&
+        data.photoThumbUrl.size() <= 60000 &&
+        data.dateKey is string &&
+        data.dateKey.size() == 10 &&
+        data.dateKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+        isValidString(data.notes, 0, 300) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
     // Users collection (PII isolated to owner or admin)
     match /users/{userId} {
       allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
@@ -309,6 +377,66 @@ service cloud.firestore {
         );
       allow update: if false;
       allow delete: if isVerified() && isValidId(logId) && (existing().ownerId == request.auth.uid || isAdmin());
+    }
+
+    // Enrolled student roster with reference face photo
+    match /studentRoster/{rosterId} {
+      allow get: if isSignedIn() && isValidId(rosterId) && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow create: if isVerified() &&
+        isValidId(rosterId) &&
+        isValidStudentRoster(incoming()) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          exists(/databases/$(database)/documents/schools/$(incoming().schoolId)) ||
+          existsAfter(/databases/$(database)/documents/schools/$(incoming().schoolId))
+        );
+      allow update: if isVerified() &&
+        isValidId(rosterId) &&
+        isValidStudentRoster(incoming()) &&
+        (existing().ownerId == request.auth.uid || isAdmin()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().schoolId == existing().schoolId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'studentName', 'rollNumber', 'gender', 'age', 'className', 'section',
+          'gradeGroup', 'guardianName', 'photoThumbUrl', 'updatedAt'
+        ]);
+      allow delete: if isVerified() && isValidId(rosterId) && (existing().ownerId == request.auth.uid || isAdmin());
+    }
+
+    // Individual student meal captures with editable student details
+    match /studentMeals/{recordId} {
+      allow get: if isSignedIn() && isValidId(recordId) && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow create: if isVerified() &&
+        isValidId(recordId) &&
+        isValidStudentMeal(incoming()) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          exists(/databases/$(database)/documents/schools/$(incoming().schoolId)) ||
+          existsAfter(/databases/$(database)/documents/schools/$(incoming().schoolId))
+        );
+      allow update: if isVerified() &&
+        isValidId(recordId) &&
+        isValidStudentMeal(incoming()) &&
+        (existing().ownerId == request.auth.uid || isAdmin()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().schoolId == existing().schoolId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'rosterId', 'studentName', 'rollNumber', 'gender', 'age', 'className',
+          'section', 'gradeGroup', 'guardianName', 'mealItems', 'hasFilledPlate',
+          'visionVerified', 'matchedConfidence', 'visionNote', 'photoThumbUrl',
+          'dateKey', 'notes', 'updatedAt'
+        ]);
+      allow delete: if isVerified() && isValidId(recordId) && (existing().ownerId == request.auth.uid || isAdmin());
     }
 
     // Locked admins registry (managed outside client SDK)

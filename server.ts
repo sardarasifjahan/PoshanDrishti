@@ -266,6 +266,182 @@ async function startServer() {
     }
   });
 
+  app.post('/api/identify-live', async (req: Request, res: Response) => {
+    try {
+      if (!process.env.GEMINI_API_KEY) {
+        res.status(503).json({ error: 'GEMINI_API_KEY is not configured on the server.' });
+        return;
+      }
+
+      const body = (req.body || {}) as {
+        studentFrameBase64?: string;
+        studentMimeType?: string;
+        mealFrameBase64?: string;
+        mealMimeType?: string;
+        gradeGroup?: 'PRIMARY' | 'UPPER_PRIMARY';
+        roster?: Array<{
+          id?: string;
+          studentName?: string;
+          rollNumber?: string;
+          gender?: string;
+          className?: string;
+          section?: string;
+          photoThumbUrl?: string;
+        }>;
+      };
+
+      const rawStudent = typeof body.studentFrameBase64 === 'string' ? body.studentFrameBase64.trim() : '';
+      if (!rawStudent) {
+        res.status(400).json({ error: 'Missing student camera frame.' });
+        return;
+      }
+      const studentMime =
+        typeof body.studentMimeType === 'string' && ALLOWED_MIME_TYPES.has(body.studentMimeType.toLowerCase())
+          ? body.studentMimeType.toLowerCase()
+          : 'image/jpeg';
+      const studentClean = rawStudent.includes(',') ? rawStudent.split(',')[1] : rawStudent;
+
+      const rawMeal = typeof body.mealFrameBase64 === 'string' ? body.mealFrameBase64.trim() : '';
+      const mealMime =
+        typeof body.mealMimeType === 'string' && ALLOWED_MIME_TYPES.has(body.mealMimeType.toLowerCase())
+          ? body.mealMimeType.toLowerCase()
+          : 'image/jpeg';
+      const mealClean = rawMeal ? (rawMeal.includes(',') ? rawMeal.split(',')[1] : rawMeal) : '';
+
+      const rosterInput = Array.isArray(body.roster) ? body.roster.slice(0, 12) : [];
+      const refRoster = rosterInput.filter(
+        (r) => r && typeof r.id === 'string' && r.id.trim() && typeof r.studentName === 'string'
+      );
+
+      const contentBlocks: Array<
+        | { type: 'text'; text: string }
+        | { type: 'image'; mime_type: string; data: string }
+      > = [];
+
+      if (refRoster.length > 0) {
+        contentBlocks.push({
+          type: 'text',
+          text: 'ENROLLED STUDENT REFERENCE DIRECTORY (compare the live student face against these enrolled students only):',
+        });
+        for (const r of refRoster) {
+          contentBlocks.push({
+            type: 'text',
+            text: `REF_ID="${r.id}" | Name="${r.studentName}" | Roll="${r.rollNumber || ''}" | Gender="${r.gender || ''}" | Class="${r.className || ''}-${r.section || ''}"`,
+          });
+          if (typeof r.photoThumbUrl === 'string' && r.photoThumbUrl.startsWith('data:image/')) {
+            const match = /^data:(image\/[a-zA-Z+]+);base64,(.+)$/.exec(r.photoThumbUrl);
+            if (match && ALLOWED_MIME_TYPES.has(match[1].toLowerCase())) {
+              contentBlocks.push({
+                type: 'image',
+                mime_type: match[1].toLowerCase(),
+                data: match[2],
+              });
+            }
+          }
+        }
+      }
+
+      contentBlocks.push({
+        type: 'text',
+        text: 'LIVE CAMERA FRAME — STUDENT & PLATE (identify the foreground student facing the camera or holding a plate, count students/filled plates/empty plates, and list visible meal items carried):',
+      });
+      contentBlocks.push({
+        type: 'image',
+        mime_type: studentMime,
+        data: studentClean,
+      });
+
+      if (mealClean) {
+        contentBlocks.push({
+          type: 'text',
+          text: 'OPTIONAL CAMERA 1 FRAME — OVERHEAD MEAL PLATE (use this close-up to verify exact cooked food items and quality score):',
+        });
+        contentBlocks.push({
+          type: 'image',
+          mime_type: mealMime,
+          data: mealClean,
+        });
+      }
+
+      contentBlocks.push({
+        type: 'text',
+        text:
+          refRoster.length > 0
+            ? 'Match the live student to ONE REF_ID ONLY if the face clearly matches a reference photo (otherwise return matchedStudentId: "" and matchConfidence: 0). Return realistic matchConfidence (0-100), concise matchReason, studentsDetected, platesWithFood, emptyPlates, mealItems carried, mealQualityScore (0-100), mealStatus, summary, and optional normalized [ymin, xmin, ymax, xmax] bounding boxes in 0-1000 for studentBox and plateBox.'
+            : 'No enrolled reference photos provided. Return matchedStudentId: "", matchConfidence: 0, matchReason: "No enrolled roster photos available.", and still detect studentsDetected, platesWithFood, emptyPlates, mealItems carried, mealQualityScore, mealStatus, summary, studentBox, and plateBox.',
+      });
+
+      const liveSchema = {
+        type: 'object',
+        properties: {
+          matchedStudentId: { type: 'string' },
+          matchConfidence: { type: 'integer' },
+          matchReason: { type: 'string' },
+          studentsDetected: { type: 'integer' },
+          platesWithFood: { type: 'integer' },
+          emptyPlates: { type: 'integer' },
+          mealItems: { type: 'array', items: { type: 'string' } },
+          mealQualityScore: { type: 'integer' },
+          mealStatus: { type: 'string', enum: ['PASS', 'WARNING', 'CRITICAL'] },
+          summary: { type: 'string' },
+          studentBox: { type: 'array', items: { type: 'integer' } },
+          plateBox: { type: 'array', items: { type: 'integer' } },
+        },
+        required: [
+          'matchedStudentId',
+          'matchConfidence',
+          'matchReason',
+          'studentsDetected',
+          'platesWithFood',
+          'emptyPlates',
+          'mealItems',
+          'mealQualityScore',
+          'mealStatus',
+          'summary',
+        ],
+      };
+
+      const interaction = await ai.interactions.create({
+        model: 'gemini-helium',
+        system_instruction:
+          'You are a fast edge vision matcher inside PoshanDrishti for Indian government school Mid-Day Meal stations. Be conservative with identity matches (only match when the face genuinely resembles the enrolled reference photo). Always detect exact visible food items carried on the plate.',
+        input: contentBlocks,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: liveSchema,
+        },
+        generation_config: {
+          thinking_level: 'minimal',
+        },
+        store: false,
+      });
+
+      const rawText = interaction.output_text?.trim();
+      if (!rawText) {
+        res.status(502).json({ error: 'Empty response from live recognition engine.' });
+        return;
+      }
+
+      const parsed = JSON.parse(rawText);
+      const validId = refRoster.some((r) => r.id === parsed.matchedStudentId)
+        ? parsed.matchedStudentId
+        : '';
+      res.json({
+        result: {
+          ...parsed,
+          matchedStudentId: validId,
+          matchConfidence: validId ? Math.max(0, Math.min(100, Math.round(Number(parsed.matchConfidence || 0)))) : 0,
+        },
+        analyzedAt: new Date().toISOString(),
+      });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Live recognition failed.';
+      console.error('[/api/identify-live] Error:', message);
+      res.status(500).json({ error: message });
+    }
+  });
+
   if (!isProduction) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({

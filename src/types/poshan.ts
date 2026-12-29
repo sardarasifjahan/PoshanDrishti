@@ -126,6 +126,67 @@ export interface AttendanceLogRecord {
   createdAt?: unknown;
 }
 
+export type StudentGender = 'Male' | 'Female' | 'Other';
+
+export interface StudentRosterRecord {
+  id: string;
+  schoolId: string;
+  schoolName: string;
+  ownerId: string;
+  studentName: string;
+  rollNumber: string;
+  gender: StudentGender;
+  age: number;
+  className: string;
+  section: string;
+  gradeGroup: GradeGroup;
+  guardianName: string;
+  photoThumbUrl: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface StudentMealRecord {
+  id: string;
+  schoolId: string;
+  schoolName: string;
+  ownerId: string;
+  rosterId: string;
+  studentName: string;
+  rollNumber: string;
+  gender: StudentGender;
+  age: number;
+  className: string;
+  section: string;
+  gradeGroup: GradeGroup;
+  guardianName: string;
+  mealItems: string[];
+  hasFilledPlate: boolean;
+  visionVerified: boolean;
+  matchedConfidence: number;
+  visionNote: string;
+  photoThumbUrl: string;
+  dateKey: string;
+  notes: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface LiveIdentifyResult {
+  matchedStudentId: string;
+  matchConfidence: number;
+  matchReason: string;
+  studentsDetected: number;
+  platesWithFood: number;
+  emptyPlates: number;
+  mealItems: string[];
+  mealQualityScore: number;
+  mealStatus: InspectionStatus;
+  summary: string;
+  studentBox?: [number, number, number, number];
+  plateBox?: [number, number, number, number];
+}
+
 export interface ScenePreset {
   id: string;
   label: string;

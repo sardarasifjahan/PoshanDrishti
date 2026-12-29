@@ -27,6 +27,9 @@ import type {
   InspectionRecord,
   SchoolRecord,
   SensorReadings,
+  StudentGender,
+  StudentMealRecord,
+  StudentRosterRecord,
   VisionInspectionResult,
 } from '../types/poshan';
 
@@ -576,6 +579,320 @@ export async function deleteAttendanceEntry(logId: string): Promise<void> {
   const path = `attendanceLogs/${logId}`;
   try {
     await deleteDoc(doc(db, 'attendanceLogs', logId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export function subscribeStudentMeals(
+  uid: string,
+  onData: (items: StudentMealRecord[]) => void,
+  onError?: (err: Error) => void
+): Unsubscribe {
+  const path = 'studentMeals';
+  const q = query(collection(db, path), where('ownerId', '==', uid), limit(40));
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const rows: StudentMealRecord[] = snapshot.docs.map((d) => ({
+        id: d.id,
+        ...(d.data() as Omit<StudentMealRecord, 'id'>),
+      }));
+      rows.sort((a, b) => getMillis(b.updatedAt || b.createdAt) - getMillis(a.updatedAt || a.createdAt));
+      onData(rows);
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, path);
+      } catch (wrapped) {
+        onError?.(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+      }
+    }
+  );
+}
+
+export function subscribeStudentRoster(
+  uid: string,
+  onData: (items: StudentRosterRecord[]) => void,
+  onError?: (err: Error) => void
+): Unsubscribe {
+  const path = 'studentRoster';
+  const q = query(collection(db, path), where('ownerId', '==', uid), limit(50));
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const rows: StudentRosterRecord[] = snapshot.docs.map((d) => ({
+        id: d.id,
+        ...(d.data() as Omit<StudentRosterRecord, 'id'>),
+      }));
+      rows.sort((a, b) => a.studentName.localeCompare(b.studentName));
+      onData(rows);
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, path);
+      } catch (wrapped) {
+        onError?.(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+      }
+    }
+  );
+}
+
+export interface StudentRosterInput {
+  studentName: string;
+  rollNumber: string;
+  gender: StudentGender;
+  age: number;
+  className: string;
+  section: string;
+  gradeGroup: GradeGroup;
+  guardianName: string;
+  photoThumbUrl: string;
+}
+
+export async function createStudentRoster(params: {
+  uid: string;
+  school: SchoolRecord | null;
+  data: StudentRosterInput;
+}): Promise<string> {
+  const { uid, school, data } = params;
+  const schoolId = school?.id || getUserDefaultSchoolId(uid);
+  const schoolName = clampStr(school?.name || DEFAULT_SCHOOL_DRAFT.name, 140);
+  const rosterId = makeDocId('rst');
+  const path = `studentRoster/${rosterId}`;
+  const safeThumb =
+    data.photoThumbUrl && data.photoThumbUrl.length <= 60000 ? data.photoThumbUrl : '';
+
+  const batch = writeBatch(db);
+  if (!school) {
+    batch.set(doc(db, 'schools', schoolId), {
+      schoolCode: DEFAULT_SCHOOL_DRAFT.schoolCode,
+      name: schoolName,
+      district: DEFAULT_SCHOOL_DRAFT.district,
+      block: DEFAULT_SCHOOL_DRAFT.block,
+      enrolledPrimary: DEFAULT_SCHOOL_DRAFT.enrolledPrimary,
+      enrolledUpperPrimary: DEFAULT_SCHOOL_DRAFT.enrolledUpperPrimary,
+      deviceId: DEFAULT_SCHOOL_DRAFT.deviceId,
+      ownerId: cleanId(uid),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  batch.set(doc(db, 'studentRoster', rosterId), {
+    schoolId,
+    schoolName,
+    ownerId: cleanId(uid),
+    studentName: clampStr(data.studentName, 100),
+    rollNumber: clampStr(data.rollNumber, 32),
+    gender: data.gender,
+    age: clampInt(data.age, 0, 25),
+    className: clampStr(data.className, 32),
+    section: clampStr(data.section || 'A', 16),
+    gradeGroup: data.gradeGroup,
+    guardianName: clampStr(data.guardianName || '', 100),
+    photoThumbUrl: safeThumb,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+
+  try {
+    await batch.commit();
+    return rosterId;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function updateStudentRoster(
+  rosterId: string,
+  data: StudentRosterInput
+): Promise<void> {
+  const path = `studentRoster/${rosterId}`;
+  const safeThumb =
+    data.photoThumbUrl && data.photoThumbUrl.length <= 60000 ? data.photoThumbUrl : '';
+  try {
+    await updateDoc(doc(db, 'studentRoster', rosterId), {
+      studentName: clampStr(data.studentName, 100),
+      rollNumber: clampStr(data.rollNumber, 32),
+      gender: data.gender,
+      age: clampInt(data.age, 0, 25),
+      className: clampStr(data.className, 32),
+      section: clampStr(data.section || 'A', 16),
+      gradeGroup: data.gradeGroup,
+      guardianName: clampStr(data.guardianName || '', 100),
+      photoThumbUrl: safeThumb,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteStudentRoster(rosterId: string): Promise<void> {
+  const path = `studentRoster/${rosterId}`;
+  try {
+    await deleteDoc(doc(db, 'studentRoster', rosterId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export interface StudentMealInput {
+  rosterId?: string;
+  studentName: string;
+  rollNumber: string;
+  gender?: StudentGender;
+  age?: number;
+  className: string;
+  section?: string;
+  gradeGroup: GradeGroup;
+  guardianName?: string;
+  mealItems: string[];
+  hasFilledPlate: boolean;
+  visionVerified: boolean;
+  matchedConfidence?: number;
+  visionNote: string;
+  photoThumbUrl: string;
+  dateKey: string;
+  notes: string;
+}
+
+export async function createStudentMealRecord(params: {
+  uid: string;
+  school: SchoolRecord | null;
+  data: StudentMealInput;
+}): Promise<string> {
+  const { uid, school, data } = params;
+  const schoolId = school?.id || getUserDefaultSchoolId(uid);
+  const schoolName = clampStr(school?.name || DEFAULT_SCHOOL_DRAFT.name, 140);
+  const recordId = makeDocId('stm');
+  const path = `studentMeals/${recordId}`;
+
+  const mealItems = data.mealItems
+    .slice(0, 8)
+    .map((s) => clampStr(String(s), 160))
+    .filter(Boolean);
+
+  const safeThumb =
+    data.photoThumbUrl && data.photoThumbUrl.length <= 60000 ? data.photoThumbUrl : '';
+  const safeDate = /^\d{4}-\d{2}-\d{2}$/.test(data.dateKey) ? data.dateKey : getTodayDateKey();
+
+  const batch = writeBatch(db);
+  if (!school) {
+    batch.set(doc(db, 'schools', schoolId), {
+      schoolCode: DEFAULT_SCHOOL_DRAFT.schoolCode,
+      name: schoolName,
+      district: DEFAULT_SCHOOL_DRAFT.district,
+      block: DEFAULT_SCHOOL_DRAFT.block,
+      enrolledPrimary: DEFAULT_SCHOOL_DRAFT.enrolledPrimary,
+      enrolledUpperPrimary: DEFAULT_SCHOOL_DRAFT.enrolledUpperPrimary,
+      deviceId: DEFAULT_SCHOOL_DRAFT.deviceId,
+      ownerId: cleanId(uid),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  batch.set(doc(db, 'studentMeals', recordId), {
+    schoolId,
+    schoolName,
+    ownerId: cleanId(uid),
+    rosterId: clampStr(data.rosterId || '', 128),
+    studentName: clampStr(data.studentName, 100),
+    rollNumber: clampStr(data.rollNumber, 32),
+    gender: data.gender || 'Male',
+    age: clampInt(data.age ?? 0, 0, 25),
+    className: clampStr(data.className, 32),
+    section: clampStr(data.section || 'A', 16),
+    gradeGroup: data.gradeGroup,
+    guardianName: clampStr(data.guardianName || '', 100),
+    mealItems,
+    hasFilledPlate: Boolean(data.hasFilledPlate),
+    visionVerified: Boolean(data.visionVerified),
+    matchedConfidence: clampInt(data.matchedConfidence ?? 0, 0, 100),
+    visionNote: clampStr(data.visionNote || '', 300),
+    photoThumbUrl: safeThumb,
+    dateKey: safeDate,
+    notes: clampStr(data.notes || '', 300),
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+
+  try {
+    await batch.commit();
+    return recordId;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function updateStudentMealRecord(
+  recordId: string,
+  data: StudentMealInput
+): Promise<void> {
+  const path = `studentMeals/${recordId}`;
+  const mealItems = data.mealItems
+    .slice(0, 8)
+    .map((s) => clampStr(String(s), 160))
+    .filter(Boolean);
+  const safeThumb =
+    data.photoThumbUrl && data.photoThumbUrl.length <= 60000 ? data.photoThumbUrl : '';
+  const safeDate = /^\d{4}-\d{2}-\d{2}$/.test(data.dateKey) ? data.dateKey : getTodayDateKey();
+
+  try {
+    await updateDoc(doc(db, 'studentMeals', recordId), {
+      rosterId: clampStr(data.rosterId || '', 128),
+      studentName: clampStr(data.studentName, 100),
+      rollNumber: clampStr(data.rollNumber, 32),
+      gender: data.gender || 'Male',
+      age: clampInt(data.age ?? 0, 0, 25),
+      className: clampStr(data.className, 32),
+      section: clampStr(data.section || 'A', 16),
+      gradeGroup: data.gradeGroup,
+      guardianName: clampStr(data.guardianName || '', 100),
+      mealItems,
+      hasFilledPlate: Boolean(data.hasFilledPlate),
+      visionVerified: Boolean(data.visionVerified),
+      matchedConfidence: clampInt(data.matchedConfidence ?? 0, 0, 100),
+      visionNote: clampStr(data.visionNote || '', 300),
+      photoThumbUrl: safeThumb,
+      dateKey: safeDate,
+      notes: clampStr(data.notes || '', 300),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function upsertTodayStudentMeal(params: {
+  uid: string;
+  school: SchoolRecord | null;
+  existingRecords: StudentMealRecord[];
+  data: StudentMealInput;
+}): Promise<{ id: string; action: 'created' | 'updated' }> {
+  const { uid, school, existingRecords, data } = params;
+  const dateKey = /^\d{4}-\d{2}-\d{2}$/.test(data.dateKey) ? data.dateKey : getTodayDateKey();
+  const match = existingRecords.find(
+    (r) =>
+      r.dateKey === dateKey &&
+      ((data.rosterId && r.rosterId === data.rosterId) ||
+        (r.rollNumber.trim().toLowerCase() === data.rollNumber.trim().toLowerCase() &&
+          r.className.trim().toLowerCase() === data.className.trim().toLowerCase()))
+  );
+  if (match) {
+    await updateStudentMealRecord(match.id, { ...data, dateKey });
+    return { id: match.id, action: 'updated' };
+  }
+  const id = await createStudentMealRecord({ uid, school, data: { ...data, dateKey } });
+  return { id, action: 'created' };
+}
+
+export async function deleteStudentMealRecord(recordId: string): Promise<void> {
+  const path = `studentMeals/${recordId}`;
+  try {
+    await deleteDoc(doc(db, 'studentMeals', recordId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }

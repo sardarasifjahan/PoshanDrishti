@@ -6,6 +6,7 @@ import { VisionConsole } from './components/VisionConsole';
 import { AlertsPanel } from './components/AlertsPanel';
 import { AttendancePanel } from './components/AttendancePanel';
 import { HardwareBlueprint } from './components/HardwareBlueprint';
+import { NutritionAnalytics } from './components/NutritionAnalytics';
 import { ADMIN_EMAIL } from './data/presets';
 import { auth, signInWithGoogle, signOutUser } from './lib/firebase';
 import {
@@ -14,15 +15,19 @@ import {
   subscribeAttendanceLogs,
   subscribeInspections,
   subscribeSchool,
+  subscribeStudentMeals,
+  subscribeStudentRoster,
 } from './lib/firestoreService';
 import type {
   AlertRecord,
   AttendanceLogRecord,
   InspectionRecord,
   SchoolRecord,
+  StudentMealRecord,
+  StudentRosterRecord,
 } from './types/poshan';
 
-type ActiveTab = 'station' | 'alerts' | 'attendance' | 'device';
+type ActiveTab = 'station' | 'nutrition' | 'alerts' | 'attendance' | 'device';
 
 interface ToastMessage {
   id: number;
@@ -39,6 +44,8 @@ function DashboardShell() {
   const [inspections, setInspections] = useState<InspectionRecord[]>([]);
   const [alerts, setAlerts] = useState<AlertRecord[]>([]);
   const [attendanceLogs, setAttendanceLogs] = useState<AttendanceLogRecord[]>([]);
+  const [studentMeals, setStudentMeals] = useState<StudentMealRecord[]>([]);
+  const [roster, setRoster] = useState<StudentRosterRecord[]>([]);
 
   const [toast, setToast] = useState<ToastMessage | null>(null);
   const [authBusy, setAuthBusy] = useState(false);
@@ -68,6 +75,8 @@ function DashboardShell() {
         setInspections([]);
         setAlerts([]);
         setAttendanceLogs([]);
+        setStudentMeals([]);
+        setRoster([]);
       }
     });
     return unsubscribe;
@@ -85,12 +94,16 @@ function DashboardShell() {
     const unsubInsp = subscribeInspections(uid, setInspections, handleSubError);
     const unsubAlerts = subscribeAlerts(uid, isAdmin, setAlerts, handleSubError);
     const unsubAtt = subscribeAttendanceLogs(uid, setAttendanceLogs, handleSubError);
+    const unsubStudentMeals = subscribeStudentMeals(uid, setStudentMeals, handleSubError);
+    const unsubRoster = subscribeStudentRoster(uid, setRoster, handleSubError);
 
     return () => {
       unsubSchool();
       unsubInsp();
       unsubAlerts();
       unsubAtt();
+      unsubStudentMeals();
+      unsubRoster();
     };
   }, [authReady, uid, isAdmin]);
 
@@ -132,6 +145,7 @@ function DashboardShell() {
             {(
               [
                 { id: 'station', label: 'Live Station' },
+                { id: 'nutrition', label: 'Nutrition' },
                 {
                   id: 'alerts',
                   label: openAlertsCount > 0 ? `Alerts (${openAlertsCount})` : 'Alerts',
@@ -192,8 +206,19 @@ function DashboardShell() {
             userUid={uid}
             school={school}
             recentInspections={inspections}
+            roster={roster}
+            studentMeals={studentMeals}
             onRequireSignIn={handleSignIn}
             onNotify={notify}
+          />
+        )}
+        {activeTab === 'nutrition' && (
+          <NutritionAnalytics
+            userUid={uid}
+            school={school}
+            inspections={inspections}
+            onRequireSignIn={handleSignIn}
+            onGoToStation={() => setActiveTab('station')}
           />
         )}
         {activeTab === 'alerts' && (
@@ -210,6 +235,8 @@ function DashboardShell() {
             userUid={uid}
             school={school}
             logs={attendanceLogs}
+            studentMeals={studentMeals}
+            roster={roster}
             onRequireSignIn={handleSignIn}
             onNotify={notify}
           />
