@@ -213,7 +213,7 @@ async function startServer() {
       ].join('\n');
 
       const interaction = await ai.interactions.create({
-        model: 'gemini-helium',
+        model: 'gemini-3.5-flash-lite',
         system_instruction:
           'You are the computer vision inspection engine inside PoshanDrishti, an IoT food quality, hygiene, and attendance monitoring device deployed in Indian government schools under PM POSHAN. Return strictly valid JSON matching the requested schema.',
         input: [
@@ -231,9 +231,6 @@ async function startServer() {
           type: 'text',
           mime_type: 'application/json',
           schema: INSPECTION_SCHEMA,
-        },
-        generation_config: {
-          thinking_level: 'low',
         },
         store: false,
       });
@@ -259,7 +256,10 @@ async function startServer() {
         return;
       }
       if (message.includes('RESOURCE_EXHAUSTED') || message.includes('429')) {
-        res.status(429).json({ error: 'Gemini API quota temporarily exceeded. Please wait a moment and try again.' });
+        res.status(429).json({
+          error:
+            'Gemini API rate limit exceeded. Wait before retrying or select a billing-enabled API key in Settings > Secrets to increase your quota.',
+        });
         return;
       }
       res.status(500).json({ error: message });
@@ -402,7 +402,7 @@ async function startServer() {
       };
 
       const interaction = await ai.interactions.create({
-        model: 'gemini-helium',
+        model: 'gemini-3.5-flash-lite',
         system_instruction:
           'You are a fast edge vision matcher inside PoshanDrishti for Indian government school Mid-Day Meal stations. Be conservative with identity matches (only match when the face genuinely resembles the enrolled reference photo). Always detect exact visible food items carried on the plate.',
         input: contentBlocks,
@@ -410,9 +410,6 @@ async function startServer() {
           type: 'text',
           mime_type: 'application/json',
           schema: liveSchema,
-        },
-        generation_config: {
-          thinking_level: 'minimal',
         },
         store: false,
       });
@@ -438,6 +435,17 @@ async function startServer() {
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Live recognition failed.';
       console.error('[/api/identify-live] Error:', message);
+      if (message.includes('API_KEY_INVALID') || message.includes('PERMISSION_DENIED')) {
+        res.status(401).json({ error: 'Please verify your Gemini API key in Settings > Secrets.' });
+        return;
+      }
+      if (message.includes('RESOURCE_EXHAUSTED') || message.includes('429')) {
+        res.status(429).json({
+          error:
+            'Gemini API rate limit exceeded. Wait before retrying or select a billing-enabled API key in Settings > Secrets to increase your quota.',
+        });
+        return;
+      }
       res.status(500).json({ error: message });
     }
   });

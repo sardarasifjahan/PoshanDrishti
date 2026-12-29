@@ -3,8 +3,11 @@ import {
   AlertTriangle,
   Camera,
   CheckCircle2,
+  Cpu,
   Eye,
   EyeOff,
+  GraduationCap,
+  Layers,
   Loader2,
   Play,
   Save,
@@ -30,9 +33,14 @@ import {
   SCENE_PRESETS,
 } from '../data/presets';
 import type {
+  DetectionEngine,
   GradeGroup,
   InspectionRecord,
   LiveIdentifyResult,
+  LocalFaceSample,
+  LocalIdentifyResult,
+  LocalMealClass,
+  LocalMealSample,
   SchoolRecord,
   SensorReadings,
   StudentMealRecord,
@@ -47,6 +55,13 @@ import {
   saveInspectionBundle,
   upsertTodayStudentMeal,
 } from '../lib/firestoreService';
+import { extractFaceDescriptor, matchFaceDescriptor } from '../lib/localFaceEngine';
+import { predictMealLocal } from '../lib/localMealEngine';
+import { loadFaceSamples, loadMealClasses, loadMealSamples } from '../lib/localStore';
+import { formatSpokenAlert, formatSpokenStudentRecorded, UI_STRINGS, type AppLang } from '../lib/i18n';
+import { speakMessage } from '../lib/voiceAlerts';
+import { enqueueSyncItem } from '../lib/offlineQueue';
+import { RateLimitModal } from './RateLimitModal';
 
 interface VisionConsoleProps {
   userUid: string | null;
@@ -54,6 +69,11 @@ interface VisionConsoleProps {
   recentInspections: InspectionRecord[];
   roster: StudentRosterRecord[];
   studentMeals: StudentMealRecord[];
+  trainingVersion: number;
+  lang: AppLang;
+  voiceEnabled: boolean;
+  onQueueChanged: () => void;
+  onOpenTraining: () => void;
   onRequireSignIn: () => void;
   onNotify: (tone: 'success' | 'error' | 'info', msg: string) => void;
 }
@@ -95,6 +115,49 @@ async function urlToBase64(url: string): Promise<{ base64: string; mimeType: str
     reader.onerror = () => reject(new Error('Failed to read image data.'));
     reader.readAsDataURL(blob);
   });
+}
+
+async function computeFrameSignature(source: string): Promise<Uint8Array | null> {
+  if (!source) return null;
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      const w = 16;
+      const h = 12;
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        resolve(null);
+        return;
+      }
+      ctx.drawImage(img, 0, 0, w, h);
+      try {
+        const data = ctx.getImageData(0, 0, w, h).data;
+        const sig = new Uint8Array(w * h);
+        for (let i = 0; i < w * h; i++) {
+          const offset = i * 4;
+          sig[i] = Math.round(data[offset] * 0.299 + data[offset + 1] * 0.587 + data[offset + 2] * 0.114);
+        }
+        resolve(sig);
+      } catch {
+        resolve(null);
+      }
+    };
+    img.onerror = () => resolve(null);
+    img.src = source;
+  });
+}
+
+function hasSignatureChanged(prev: Uint8Array | null, next: Uint8Array | null, threshold = 6): boolean {
+  if (!prev || !next || prev.length !== next.length) return true;
+  let diffSum = 0;
+  for (let i = 0; i < prev.length; i++) {
+    diffSum += Math.abs(prev[i] - next[i]);
+  }
+  return diffSum / prev.length >= threshold;
 }
 
 async function compressToThumb(source: string): Promise<string> {
@@ -167,21 +230,97 @@ export function VisionConsole({
   recentInspections,
   roster,
   studentMeals,
+  trainingVersion,
+  lang,
+  voiceEnabled,
+  onQueueChanged,
+  onOpenTraining,
   onRequireSignIn,
   onNotify,
 }: VisionConsoleProps) {
+  const t = UI_STRINGS[lang];
   const [layoutMode, setLayoutMode] = useState<'dual' | 'single'>('dual');
   const [gradeGroup, setGradeGroup] = useState<GradeGroup>('PRIMARY');
   const [sensors, setSensors] = useState<SensorReadings>({ ...SCENE_PRESETS[0].sensors });
+
+  // Tunable local face match Euclidean cutoff (lower = stricter, higher = faster/looser)
+  const [matchThreshold, setMatchThreshold] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem('poshandrishti_match_cutoff'));
+      if (Number.isFinite(saved) && saved >= 0.4 && saved <= 0.68) return saved;
+    } catch {
+      // ignore storage errors
+    }
+    return 0.56;
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('poshandrishti_match_cutoff', String(matchThreshold));
+    } catch {
+      // ignore storage errors
+    }
+  }, [matchThreshold]);
+
+  // Engine mode switcher: local (free offline) | parallel (both side by side) | cloud (Gemini API)
+  const [engineMode, setEngineMode] = useState<DetectionEngine>(() => {
+    try {
+      const saved = localStorage.getItem('poshandrishti_engine_mode');
+      if (saved === 'local' || saved === 'parallel' || saved === 'cloud') return saved;
+    } catch {
+      // ignore storage errors
+    }
+    return 'local';
+  });
+
+  // Local offline ML datasets loaded from IndexedDB
+  const [localFaceSamples, setLocalFaceSamples] = useState<LocalFaceSample[]>([]);
+  const [localMealClasses, setLocalMealClasses] = useState<LocalMealClass[]>([]);
+  const [localMealSamples, setLocalMealSamples] = useState<LocalMealSample[]>([]);
+
+  // Rate-limit popup modal state
+  const [rateLimitOpen, setRateLimitOpen] = useState(false);
+  const [rateLimitMessage, setRateLimitMessage] = useState('');
+  const [cloudPausedByLimit, setCloudPausedByLimit] = useState(false);
 
   // Live Auto-Detect face & meal loop state
   const [liveAutoActive, setLiveAutoActive] = useState(false);
   const [autoUpdateRosterMatch, setAutoUpdateRosterMatch] = useState(true);
   const [liveScanning, setLiveScanning] = useState(false);
+  const [localScanning, setLocalScanning] = useState(false);
   const [liveIdentify, setLiveIdentify] = useState<LiveIdentifyResult | null>(null);
+  const [localIdentify, setLocalIdentify] = useState<LocalIdentifyResult | null>(null);
   const [matchedStudent, setMatchedStudent] = useState<StudentRosterRecord | null>(null);
+  const [localMatchedStudent, setLocalMatchedStudent] = useState<StudentRosterRecord | null>(null);
   const [lastLiveSyncMsg, setLastLiveSyncMsg] = useState<string>('');
+  const [liveSkipStatus, setLiveSkipStatus] = useState<string>('');
   const liveInFlightRef = useRef(false);
+  const localInFlightRef = useRef(false);
+  const lastScannedSigRef = useRef<{ student: Uint8Array | null; meal: Uint8Array | null } | null>(null);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('poshandrishti_engine_mode', engineMode);
+    } catch {
+      // ignore storage errors
+    }
+    if (engineMode !== 'cloud') setCloudPausedByLimit(false);
+  }, [engineMode]);
+
+  useEffect(() => {
+    let active = true;
+    void Promise.all([loadFaceSamples(), loadMealClasses(), loadMealSamples()]).then(
+      ([faces, classes, meals]) => {
+        if (!active) return;
+        setLocalFaceSamples(faces);
+        setLocalMealClasses(classes);
+        setLocalMealSamples(meals);
+      }
+    );
+    return () => {
+      active = false;
+    };
+  }, [trainingVersion]);
 
   // Available physical video devices (when user connects 2 USB/laptop cameras)
   const [videoDevices, setVideoDevices] = useState<MediaDeviceInfo[]>([]);
@@ -250,21 +389,264 @@ export function VisionConsole({
     };
   }, []);
 
-  const runLiveIdentifyCycle = async () => {
+  const liveContextRef = useRef({
+    studentCamActive,
+    studentUrl,
+    mealCamActive,
+    mealUrl,
+    layoutMode,
+    gradeGroup,
+    roster,
+    studentMeals,
+    autoUpdateRosterMatch,
+    userUid,
+    school,
+    engineMode,
+    localFaceSamples,
+    localMealClasses,
+    localMealSamples,
+    cloudPausedByLimit,
+    matchThreshold,
+    lang,
+    voiceEnabled,
+  });
+  liveContextRef.current = {
+    studentCamActive,
+    studentUrl,
+    mealCamActive,
+    mealUrl,
+    layoutMode,
+    gradeGroup,
+    roster,
+    studentMeals,
+    autoUpdateRosterMatch,
+    userUid,
+    school,
+    engineMode,
+    localFaceSamples,
+    localMealClasses,
+    localMealSamples,
+    cloudPausedByLimit,
+    matchThreshold,
+    lang,
+    voiceEnabled,
+  };
+
+  const triggerRateLimitPopup = (message: string, stopAutoIfCloudOnly: boolean) => {
+    setCloudPausedByLimit(true);
+    setRateLimitMessage(message);
+    setRateLimitOpen(true);
+    if (stopAutoIfCloudOnly && liveContextRef.current.engineMode === 'cloud') {
+      setLiveAutoActive(false);
+    }
+  };
+
+  const runLocalIdentifyCycle = async () => {
+    if (localInFlightRef.current) return;
+    localInFlightRef.current = true;
+    setLocalScanning(true);
+    const t0 = performance.now();
+    const ctx = liveContextRef.current;
+
+    try {
+      const studentSrc = ctx.studentCamActive
+        ? grabFrameFromVideo(studentVideoRef.current) || ctx.studentUrl
+        : ctx.studentUrl;
+      const mealSrc =
+        ctx.layoutMode === 'dual'
+          ? ctx.mealCamActive
+            ? grabFrameFromVideo(mealVideoRef.current) || ctx.mealUrl
+            : ctx.mealUrl
+          : studentSrc;
+
+      const [faceResult, mealPred] = await Promise.all([
+        ctx.localFaceSamples.length > 0
+          ? extractFaceDescriptor(studentSrc).catch(() => ({
+              descriptor: null,
+              box: null,
+              facesDetected: 0,
+              score: 0,
+            }))
+          : Promise.resolve({ descriptor: null, box: null, facesDetected: 0, score: 0 }),
+        ctx.localMealSamples.length > 0
+          ? predictMealLocal(mealSrc, ctx.localMealClasses, ctx.localMealSamples).catch(() => null)
+          : Promise.resolve(null),
+      ]);
+
+      let matchOutcome = {
+        rosterId: '',
+        studentName: '',
+        confidence: 0,
+        distance: 1,
+        reason:
+          ctx.localFaceSamples.length === 0
+            ? 'No local face vectors trained yet. Click Training to enroll student faces.'
+            : 'No clear face detected in Camera 2 frame.',
+      };
+
+      if (faceResult.descriptor) {
+        matchOutcome = matchFaceDescriptor(
+          faceResult.descriptor,
+          ctx.localFaceSamples,
+          ctx.roster,
+          ctx.matchThreshold
+        );
+      }
+
+      const elapsed = Math.max(1, Math.round(performance.now() - t0));
+      const localRes: LocalIdentifyResult = {
+        matchedStudentId: matchOutcome.rosterId,
+        matchedStudentName: matchOutcome.studentName,
+        matchConfidence: matchOutcome.confidence,
+        distance: matchOutcome.distance,
+        matchReason: matchOutcome.reason,
+        facesDetected: faceResult.facesDetected,
+        studentBox: faceResult.box || undefined,
+        mealPrediction: mealPred,
+        inferenceMs: elapsed,
+      };
+      setLocalIdentify(localRes);
+
+      const latest = liveContextRef.current;
+      const found = matchOutcome.rosterId
+        ? latest.roster.find((r) => r.id === matchOutcome.rosterId) || null
+        : null;
+      setLocalMatchedStudent(found);
+
+      if (mealPred && mealPred.status === 'CRITICAL' && latest.voiceEnabled) {
+        speakMessage(
+          formatSpokenAlert(latest.lang, 'CRITICAL', mealPred.label),
+          latest.lang,
+          `local-alert-${mealPred.classId}`,
+          15000
+        );
+      }
+
+      if (found) {
+        if (latest.engineMode === 'local') {
+          setMatchedStudent(found);
+          setStudentName(found.studentName);
+          setRollNumber(found.rollNumber);
+          setClassName(`${found.className}-${found.section}`);
+        }
+        const hasFilled = mealPred ? mealPred.isFilledPlate : true;
+        if (latest.voiceEnabled && matchOutcome.confidence >= 60) {
+          speakMessage(
+            formatSpokenStudentRecorded(
+              latest.lang,
+              found.studentName,
+              found.rollNumber,
+              hasFilled,
+              mealPred?.label
+            ),
+            latest.lang,
+            `student-${found.id}`,
+            15000
+          );
+        }
+
+        if (latest.autoUpdateRosterMatch && latest.userUid && matchOutcome.confidence >= 60) {
+          const thumb = await compressToThumb(studentSrc);
+          const mealPayload = {
+            rosterId: found.id,
+            studentName: found.studentName,
+            rollNumber: found.rollNumber,
+            gender: found.gender,
+            age: found.age,
+            className: found.className,
+            section: found.section,
+            gradeGroup: found.gradeGroup,
+            guardianName: found.guardianName,
+            mealItems: mealPred ? [mealPred.label] : ['Local Verified Meal'],
+            hasFilledPlate: hasFilled,
+            visionVerified: true,
+            matchedConfidence: matchOutcome.confidence,
+            visionNote: `Local offline match (${elapsed} ms, dist ${matchOutcome.distance})`.slice(0, 290),
+            photoThumbUrl: thumb,
+            dateKey: getTodayDateKey(),
+            notes: `Auto-updated locally (${matchOutcome.confidence}% match · 0 API quota)`,
+          };
+
+          if (!navigator.onLine) {
+            await enqueueSyncItem({ kind: 'student_meal', payload: mealPayload });
+            onQueueChanged();
+            setLastLiveSyncMsg(`Queued offline: ${found.studentName}`);
+          } else {
+            try {
+              const up = await upsertTodayStudentMeal({
+                uid: latest.userUid,
+                school: latest.school,
+                existingRecords: latest.studentMeals,
+                data: mealPayload,
+              });
+              setLastLiveSyncMsg(
+                `Local ${up.action} ${found.studentName} at ${new Date().toLocaleTimeString('en-IN', {
+                  hour: '2-digit',
+                  minute: '2-digit',
+                  second: '2-digit',
+                })}`
+              );
+            } catch {
+              await enqueueSyncItem({ kind: 'student_meal', payload: mealPayload });
+              onQueueChanged();
+              setLastLiveSyncMsg(`Queued offline: ${found.studentName}`);
+            }
+          }
+        }
+      }
+    } catch (err) {
+      setAnalysisError(err instanceof Error ? err.message : 'Local recognition failed.');
+    } finally {
+      localInFlightRef.current = false;
+      setLocalScanning(false);
+    }
+  };
+
+  const runLiveIdentifyCycle = async (force = false) => {
+    const ctx = liveContextRef.current;
+    if (ctx.engineMode === 'local') {
+      await runLocalIdentifyCycle();
+      return;
+    }
+    if (ctx.engineMode === 'parallel') {
+      void runLocalIdentifyCycle();
+      if (ctx.cloudPausedByLimit && !force) return;
+    }
+
     if (liveInFlightRef.current) return;
     liveInFlightRef.current = true;
-    setLiveScanning(true);
-    setAnalysisError(null);
+
     try {
-      const studentSrc = studentCamActive
-        ? grabFrameFromVideo(studentVideoRef.current) || studentUrl
-        : studentUrl;
+      const studentSrc = ctx.studentCamActive
+        ? grabFrameFromVideo(studentVideoRef.current) || ctx.studentUrl
+        : ctx.studentUrl;
       const mealSrc =
-        layoutMode === 'dual'
-          ? mealCamActive
-            ? grabFrameFromVideo(mealVideoRef.current) || mealUrl
-            : mealUrl
+        ctx.layoutMode === 'dual'
+          ? ctx.mealCamActive
+            ? grabFrameFromVideo(mealVideoRef.current) || ctx.mealUrl
+            : ctx.mealUrl
           : '';
+
+      const [studentSig, mealSig] = await Promise.all([
+        computeFrameSignature(studentSrc),
+        mealSrc ? computeFrameSignature(mealSrc) : Promise.resolve(null),
+      ]);
+
+      if (!force && lastScannedSigRef.current) {
+        const studentChanged = hasSignatureChanged(lastScannedSigRef.current.student, studentSig);
+        const mealChanged =
+          ctx.layoutMode === 'dual'
+            ? hasSignatureChanged(lastScannedSigRef.current.meal, mealSig)
+            : false;
+        if (!studentChanged && !mealChanged) {
+          setLiveSkipStatus('Cloud skipped — scene unchanged');
+          return;
+        }
+      }
+
+      setLiveSkipStatus('');
+      setLiveScanning(true);
+      setAnalysisError(null);
 
       const studentPayload = await urlToBase64(studentSrc);
       const mealPayload = mealSrc ? await urlToBase64(mealSrc) : null;
@@ -277,8 +659,8 @@ export function VisionConsole({
           studentMimeType: studentPayload.mimeType,
           mealFrameBase64: mealPayload?.base64 || '',
           mealMimeType: mealPayload?.mimeType || 'image/jpeg',
-          gradeGroup,
-          roster: roster.slice(0, 12).map((r) => ({
+          gradeGroup: ctx.gradeGroup,
+          roster: ctx.roster.slice(0, 12).map((r) => ({
             id: r.id,
             studentName: r.studentName,
             rollNumber: r.rollNumber,
@@ -291,14 +673,23 @@ export function VisionConsole({
       });
       const json = await response.json();
       if (!response.ok) {
-        throw new Error(json.error || `Live identification failed (${response.status}).`);
+        const errorMsg = json.error || `Live identification failed (${response.status}).`;
+        if (response.status === 429) {
+          setAnalysisError(errorMsg);
+          triggerRateLimitPopup(errorMsg, true);
+          return;
+        }
+        throw new Error(errorMsg);
       }
 
+      setCloudPausedByLimit(false);
+      lastScannedSigRef.current = { student: studentSig, meal: mealSig };
       const res = json.result as LiveIdentifyResult;
       setLiveIdentify(res);
 
+      const latest = liveContextRef.current;
       const found = res.matchedStudentId
-        ? roster.find((r) => r.id === res.matchedStudentId) || null
+        ? latest.roster.find((r) => r.id === res.matchedStudentId) || null
         : null;
       setMatchedStudent(found);
 
@@ -307,12 +698,12 @@ export function VisionConsole({
         setRollNumber(found.rollNumber);
         setClassName(`${found.className}-${found.section}`);
 
-        if (autoUpdateRosterMatch && userUid && res.matchConfidence >= 60) {
+        if (latest.autoUpdateRosterMatch && latest.userUid && res.matchConfidence >= 60) {
           const thumb = await compressToThumb(studentSrc);
           const up = await upsertTodayStudentMeal({
-            uid: userUid,
-            school,
-            existingRecords: studentMeals,
+            uid: latest.userUid,
+            school: latest.school,
+            existingRecords: latest.studentMeals,
             data: {
               rosterId: found.id,
               studentName: found.studentName,
@@ -330,18 +721,20 @@ export function VisionConsole({
               visionNote: res.summary.slice(0, 290),
               photoThumbUrl: thumb,
               dateKey: getTodayDateKey(),
-              notes: `Auto-updated by Live Auto-Detect (${res.matchConfidence}% match)`,
+              notes: `Auto-updated by Gemini Cloud (${res.matchConfidence}% match)`,
             },
           });
           setLastLiveSyncMsg(
-            `${up.action === 'updated' ? 'Updated' : 'Saved'} ${found.studentName} (Roll ${found.rollNumber}) at ${new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}`
+            `Cloud ${up.action} ${found.studentName} (Roll ${found.rollNumber}) at ${new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}`
           );
         }
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Live detection error.';
       setAnalysisError(msg);
-      setLiveAutoActive(false);
+      if (liveContextRef.current.engineMode === 'cloud') {
+        setLiveAutoActive(false);
+      }
     } finally {
       liveInFlightRef.current = false;
       setLiveScanning(false);
@@ -350,25 +743,68 @@ export function VisionConsole({
 
   useEffect(() => {
     if (!liveAutoActive) return;
-    void runLiveIdentifyCycle();
-    const timer = window.setInterval(() => {
-      void runLiveIdentifyCycle();
-    }, 5000);
-    return () => window.clearInterval(timer);
-  }, [liveAutoActive, roster.length, autoUpdateRosterMatch, userUid, layoutMode]);
+    lastScannedSigRef.current = null;
+    if (engineMode === 'local') {
+      void runLocalIdentifyCycle();
+      const localTimer = window.setInterval(() => {
+        void runLocalIdentifyCycle();
+      }, 2200);
+      return () => window.clearInterval(localTimer);
+    }
+    if (engineMode === 'parallel') {
+      void runLocalIdentifyCycle();
+      void runLiveIdentifyCycle(true);
+      const localTimer = window.setInterval(() => {
+        void runLocalIdentifyCycle();
+      }, 2500);
+      const cloudTimer = window.setInterval(() => {
+        if (!liveContextRef.current.cloudPausedByLimit) {
+          void runLiveIdentifyCycle(false);
+        }
+      }, 15000);
+      return () => {
+        window.clearInterval(localTimer);
+        window.clearInterval(cloudTimer);
+      };
+    }
+    void runLiveIdentifyCycle(true);
+    const cloudTimer = window.setInterval(() => {
+      void runLiveIdentifyCycle(false);
+    }, 15000);
+    return () => window.clearInterval(cloudTimer);
+  }, [liveAutoActive, engineMode]);
+
+  const handleSwitchEngine = (next: DetectionEngine) => {
+    setEngineMode(next);
+    setAnalysisError(null);
+    setLiveSkipStatus('');
+    if (next !== 'cloud') setCloudPausedByLimit(false);
+    onNotify(
+      'info',
+      next === 'local'
+        ? 'Switched to Local Free Engine (0 API quota, runs offline).'
+        : next === 'parallel'
+        ? 'Switched to Parallel Mode (Local Free + Gemini Cloud side by side).'
+        : 'Switched to Gemini Cloud Vision.'
+    );
+  };
 
   const handleToggleLiveAuto = () => {
     if (liveAutoActive) {
       setLiveAutoActive(false);
+      setLiveSkipStatus('');
       onNotify('info', 'Live auto-detection stopped.');
       return;
     }
+    setLiveSkipStatus('');
     setLiveAutoActive(true);
     onNotify(
       'info',
-      roster.length > 0
-        ? `Live Auto-Detect started against ${roster.length} enrolled student(s).`
-        : 'Live Auto-Detect started (enroll students in Attendance → Enrolled Roster for face matching).'
+      engineMode === 'local'
+        ? 'Local Free Auto-Detect started (0 API quota).'
+        : engineMode === 'parallel'
+        ? 'Parallel Auto-Detect started (Local Free + Gemini Cloud side by side).'
+        : 'Gemini Cloud Auto-Detect started (15s interval, skips unchanged frames).'
     );
   };
 
@@ -525,7 +961,11 @@ export function VisionConsole({
     });
     const data = await response.json();
     if (!response.ok) {
-      throw new Error(data.error || `Inspection failed (HTTP ${response.status}).`);
+      const errMsg = data.error || `Inspection failed (HTTP ${response.status}).`;
+      if (response.status === 429) {
+        triggerRateLimitPopup(errMsg, false);
+      }
+      throw new Error(errMsg);
     }
     return data.result as VisionInspectionResult;
   };
@@ -628,11 +1068,9 @@ export function VisionConsole({
       const shouldLogAttendance =
         autoLogAttendance && (studentsDetected > 0 || platesWithFood > 0);
 
-      const outcome = await saveInspectionBundle({
-        uid: userUid,
-        school,
+      const bundlePayload = {
         sourceLabel: layoutMode === 'dual' ? `${mealLabel} + Cam 2` : mealLabel,
-        mode: 'meal_quality',
+        mode: 'meal_quality' as const,
         gradeGroup,
         sensors,
         result: mergedResult,
@@ -640,6 +1078,33 @@ export function VisionConsole({
         recipientRole,
         recordAttendance: shouldLogAttendance,
         mealType: mealResult.foodItems.slice(0, 3).join(', ') || 'Mid-Day Meal',
+      };
+
+      if (shouldAlert && voiceEnabled) {
+        speakMessage(
+          formatSpokenAlert(
+            lang,
+            mealResult.status === 'CRITICAL' ? 'CRITICAL' : 'WARNING',
+            mealResult.alertTitle || mealResult.mealSummary
+          ),
+          lang,
+          `save-alert-${mealResult.status}`,
+          10000
+        );
+      }
+
+      if (!navigator.onLine) {
+        await enqueueSyncItem({ kind: 'inspection_bundle', payload: bundlePayload });
+        onQueueChanged();
+        setSavedFlag(true);
+        onNotify('info', 'Offline: inspection queued locally and will auto-sync when online.');
+        return;
+      }
+
+      const outcome = await saveInspectionBundle({
+        uid: userUid,
+        school,
+        ...bundlePayload,
       });
 
       const savedParts = ['Inspection saved'];
@@ -704,11 +1169,51 @@ export function VisionConsole({
             <span className="font-mono">{school?.deviceId || 'PD-NODE-VNS-014'}</span>
           </p>
           <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 mt-1">
-            Live Vision &amp; IoT Inspection Station
+            {t.stationTitle}
           </h1>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {/* Engine Mode Switcher: Local Free | Parallel | Gemini Cloud */}
+          <div
+            className="flex items-center gap-0.5 p-1 bg-slate-200/70 rounded-md"
+            role="group"
+            aria-label="Vision engine mode"
+          >
+            {(
+              [
+                { id: 'local', label: t.engineLocal, icon: Cpu },
+                { id: 'parallel', label: t.engineParallel, icon: Layers },
+                { id: 'cloud', label: t.engineCloud, icon: ScanSearch },
+              ] as const
+            ).map((opt) => {
+              const Icon = opt.icon;
+              const active = engineMode === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => handleSwitchEngine(opt.id)}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
+                    active ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <Icon className="w-3 h-3" />
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+
+          <button
+            type="button"
+            onClick={onOpenTraining}
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 cursor-pointer whitespace-nowrap"
+          >
+            <GraduationCap className="w-3.5 h-3.5" />
+            {t.trainModels}
+          </button>
+
           <button
             type="button"
             onClick={handleToggleLiveAuto}
@@ -721,12 +1226,12 @@ export function VisionConsole({
             {liveAutoActive ? (
               <>
                 <Square className="w-3.5 h-3.5 fill-current" />
-                Stop Live Auto-Detect
+                {t.stopAuto}
               </>
             ) : (
               <>
                 <Play className="w-3.5 h-3.5 fill-current" />
-                Start Live Auto-Detect
+                {t.startAuto}
               </>
             )}
           </button>
@@ -739,7 +1244,7 @@ export function VisionConsole({
                 layoutMode === 'dual' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              Dual Camera
+              {t.dualCam}
             </button>
             <button
               type="button"
@@ -751,7 +1256,7 @@ export function VisionConsole({
                 layoutMode === 'single' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              Single Camera
+              {t.singleCam}
             </button>
           </div>
         </div>
@@ -1006,6 +1511,11 @@ export function VisionConsole({
                 {mealCamActive ? (
                   <>
                     <video ref={mealVideoRef} playsInline muted className="w-full h-full object-cover" />
+                    {localIdentify?.mealPrediction && showBoxes && (
+                      <div className="absolute top-2.5 left-2.5 px-2 py-1 rounded bg-slate-900/85 border border-white/20 text-white text-[11px] font-mono pointer-events-none">
+                        {localIdentify.mealPrediction.label} · {localIdentify.mealPrediction.confidence}%
+                      </div>
+                    )}
                     <button
                       type="button"
                       onClick={() => handleManualSnapshot('meal')}
@@ -1025,6 +1535,11 @@ export function VisionConsole({
                       onError={() => setMealImgFailed(true)}
                       className="w-full h-full object-cover"
                     />
+                    {localIdentify?.mealPrediction && showBoxes && (
+                      <div className="absolute top-2.5 left-2.5 px-2 py-1 rounded bg-slate-900/85 border border-white/20 text-white text-[11px] font-mono pointer-events-none">
+                        {localIdentify.mealPrediction.label} · {localIdentify.mealPrediction.confidence}%
+                      </div>
+                    )}
                     {mealResult && showBoxes && mealResult.detections.length > 0 && (
                       <DetectionOverlays detections={mealResult.detections} />
                     )}
@@ -1116,6 +1631,19 @@ export function VisionConsole({
                   {studentCamActive ? (
                     <>
                       <video ref={studentVideoRef} playsInline muted className="w-full h-full object-cover" />
+                      {localIdentify?.studentBox && showBoxes && (
+                        <DetectionOverlays
+                          detections={[
+                            {
+                              label: localMatchedStudent
+                                ? `${localMatchedStudent.studentName} · Roll ${localMatchedStudent.rollNumber} (${localIdentify.matchConfidence}%)`
+                                : `Face (${localIdentify.distance})`,
+                              category: localMatchedStudent ? 'FILLED_PLATE' : 'STUDENT',
+                              box_2d: localIdentify.studentBox,
+                            },
+                          ]}
+                        />
+                      )}
                       <button
                         type="button"
                         onClick={() => handleManualSnapshot('student')}
@@ -1135,6 +1663,19 @@ export function VisionConsole({
                         onError={() => setStudentImgFailed(true)}
                         className="w-full h-full object-cover"
                       />
+                      {localIdentify?.studentBox && showBoxes && (
+                        <DetectionOverlays
+                          detections={[
+                            {
+                              label: localMatchedStudent
+                                ? `${localMatchedStudent.studentName} · Roll ${localMatchedStudent.rollNumber} (${localIdentify.matchConfidence}%)`
+                                : `Face (${localIdentify.distance})`,
+                              category: localMatchedStudent ? 'FILLED_PLATE' : 'STUDENT',
+                              box_2d: localIdentify.studentBox,
+                            },
+                          ]}
+                        />
+                      )}
                       {studentResult && showBoxes && studentResult.detections.length > 0 && (
                         <DetectionOverlays detections={studentResult.detections} />
                       )}
@@ -1167,87 +1708,180 @@ export function VisionConsole({
             </div>
           )}
 
-          {/* Live Auto-Detect Matched Student & Meal Card */}
-          {(liveAutoActive || liveIdentify) && (
+          {/* Live Auto-Detect Results (Single or Parallel Side-by-Side) */}
+          {(liveAutoActive || liveIdentify || localIdentify) && (
             <section className="bg-white border border-slate-200 rounded-lg p-5 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2 text-xs font-semibold text-slate-900">
+                <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-slate-900">
                   <UserCheck className="w-4 h-4 text-teal-700" />
                   <span>
-                    {liveScanning
-                      ? 'Scanning live camera against enrolled roster...'
-                      : matchedStudent
-                      ? `Identified: ${matchedStudent.studentName} (${liveIdentify?.matchConfidence ?? 0}% match)`
-                      : 'Live Student & Meal Detection Active'}
+                    {engineMode === 'parallel'
+                      ? 'Parallel Engine Comparison (Local Free + Gemini Cloud)'
+                      : engineMode === 'local'
+                      ? 'Local Free Engine (Offline · 0 API Quota)'
+                      : 'Gemini Cloud Vision'}
                   </span>
+                  {(liveScanning || localScanning) && (
+                    <span className="text-[11px] font-normal text-slate-500">· Scanning...</span>
+                  )}
+                  {liveSkipStatus && !liveScanning && engineMode !== 'local' && (
+                    <span className="text-[11px] font-normal text-slate-500">· {liveSkipStatus}</span>
+                  )}
+                  {lastLiveSyncMsg && (
+                    <span className="text-[11px] font-normal text-teal-700">· {lastLiveSyncMsg}</span>
+                  )}
                 </div>
-                <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-700 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={autoUpdateRosterMatch}
-                    onChange={(e) => setAutoUpdateRosterMatch(e.target.checked)}
-                    className="rounded border-slate-300 text-teal-700"
-                  />
-                  Auto-update daily meal record
-                </label>
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <button
+                    type="button"
+                    disabled={liveScanning || localScanning}
+                    onClick={() => void runLiveIdentifyCycle(true)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 rounded border border-slate-200 transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <ScanSearch className="w-3 h-3" />
+                    Scan Now
+                  </button>
+                  <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-700 cursor-pointer whitespace-nowrap">
+                    <input
+                      type="checkbox"
+                      checked={autoUpdateRosterMatch}
+                      onChange={(e) => setAutoUpdateRosterMatch(e.target.checked)}
+                      className="rounded border-slate-300 text-teal-700"
+                    />
+                    Auto-update daily meal record
+                  </label>
+                </div>
               </div>
 
-              {matchedStudent && liveIdentify ? (
-                <div className="grid grid-cols-1 sm:grid-cols-[88px_1fr] gap-4 items-center pt-2 border-t border-slate-100">
-                  <div className="w-22 h-22 rounded-md overflow-hidden bg-slate-100 border border-slate-200 shrink-0">
-                    {matchedStudent.photoThumbUrl ? (
-                      <img
-                        src={matchedStudent.photoThumbUrl}
-                        alt={matchedStudent.studentName}
-                        referrerPolicy="no-referrer"
-                        className="w-full h-full object-cover"
-                      />
-                    ) : null}
-                  </div>
-                  <div className="space-y-1.5 text-xs">
-                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-                      <span className="text-base font-semibold text-slate-900">{matchedStudent.studentName}</span>
-                      <span className="font-mono text-teal-800 font-semibold">Roll {matchedStudent.rollNumber}</span>
-                      <span className="text-slate-600">{matchedStudent.gender} · Age {matchedStudent.age}</span>
-                      <span className="text-slate-700 font-medium">
-                        {matchedStudent.className} - Sec {matchedStudent.section}
+              <div className={engineMode === 'parallel' ? 'grid grid-cols-1 md:grid-cols-2 gap-4 pt-2 border-t border-slate-100' : 'pt-2 border-t border-slate-100'}>
+                {/* Column 1: Local Free Engine */}
+                {(engineMode === 'local' || engineMode === 'parallel') && (
+                  <div className="p-3.5 rounded-md bg-slate-50 border border-slate-200 space-y-2 text-xs">
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-slate-900 inline-flex items-center gap-1.5">
+                        <Cpu className="w-3.5 h-3.5 text-teal-700" />
+                        1. Local Free Engine
+                      </span>
+                      <span className="font-mono text-[11px] text-slate-500 tabular-nums">
+                        {localIdentify ? `${localIdentify.inferenceMs} ms · 0 quota` : 'Ready'}
                       </span>
                     </div>
-                    <p className="text-slate-600">
-                      {matchedStudent.guardianName ? `Guardian: ${matchedStudent.guardianName} · ` : ''}
-                      Meal carried:{' '}
-                      <span className="font-semibold text-slate-900">
-                        {liveIdentify.mealItems.length > 0 ? liveIdentify.mealItems.join(', ') : 'Detecting...'}
+
+                    {localMatchedStudent && localIdentify ? (
+                      <div className="space-y-1">
+                        <div className="font-semibold text-slate-900">
+                          {localMatchedStudent.studentName}{' '}
+                          <span className="font-mono text-teal-800">
+                            Roll {localMatchedStudent.rollNumber} ({localIdentify.matchConfidence}%)
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-slate-600">
+                          {localMatchedStudent.gender} · {localMatchedStudent.className}-{localMatchedStudent.section}
+                          {' · '}dist {localIdentify.distance}
+                        </div>
+                      </div>
+                    ) : (
+                      <p className="text-[11px] text-slate-600">
+                        {localIdentify?.matchReason ||
+                          `${localFaceSamples.length} face sample(s) loaded. Click Scan Now or Start Auto-Detect.`}
+                      </p>
+                    )}
+
+                    <div className="pt-2 border-t border-slate-200/70 space-y-1">
+                      <div className="flex items-center justify-between text-[11px] text-slate-600">
+                        <span>{t.matchSensitivity} ({t.strictLabel} ↔ {t.fastLabel})</span>
+                        <span className="font-mono tabular-nums font-medium text-slate-900">
+                          {matchThreshold.toFixed(2)}
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0.4}
+                        max={0.68}
+                        step={0.02}
+                        value={matchThreshold}
+                        onChange={(e) => setMatchThreshold(Number(e.target.value))}
+                        className="w-full sensor-slider"
+                      />
+                    </div>
+
+                    <div className="pt-1.5 border-t border-slate-200/70 text-[11px] text-slate-700 flex flex-wrap items-center justify-between gap-2">
+                      <span>
+                        <strong>Meal class:</strong>{' '}
+                        {localIdentify?.mealPrediction
+                          ? `${localIdentify.mealPrediction.label} (${localIdentify.mealPrediction.confidence}%)`
+                          : localMealSamples.length === 0
+                          ? 'No meal samples trained yet'
+                          : 'Waiting for scan'}
                       </span>
-                      {' · '}
-                      <span className={liveIdentify.platesWithFood > 0 ? 'text-emerald-700 font-medium' : 'text-amber-700 font-medium'}>
-                        {liveIdentify.platesWithFood > 0 ? 'Filled plate confirmed' : 'No filled plate'}
-                      </span>
-                    </p>
-                    <p className="text-[11px] text-slate-500">
-                      {liveIdentify.matchReason}
-                      {lastLiveSyncMsg ? ` · ${lastLiveSyncMsg}` : ''}
-                    </p>
+                      <button
+                        type="button"
+                        onClick={onOpenTraining}
+                        className="text-teal-700 hover:underline font-medium cursor-pointer"
+                      >
+                        Train
+                      </button>
+                    </div>
                   </div>
-                </div>
-              ) : liveIdentify ? (
-                <div className="pt-2 border-t border-slate-100 text-xs text-slate-600 space-y-1">
-                  <p>
-                    <strong className="text-slate-800">Meal detected:</strong>{' '}
-                    {liveIdentify.mealItems.length > 0 ? liveIdentify.mealItems.join(', ') : 'None visible'}
-                    {' · '}
-                    <span className="font-mono">{liveIdentify.studentsDetected} student(s)</span>
-                    {' · '}
-                    <span className="font-mono">{liveIdentify.platesWithFood} filled plate(s)</span>
-                    {' · '}
-                    <span>Score {liveIdentify.mealQualityScore}/100 ({liveIdentify.mealStatus})</span>
-                  </p>
-                  <p className="text-[11px] text-slate-500">
-                    {liveIdentify.matchReason}{' '}
-                    {roster.length === 0 && 'Enroll students under Attendance → Enrolled Roster to enable face matching.'}
-                  </p>
-                </div>
-              ) : null}
+                )}
+
+                {/* Column 2: Gemini Cloud Engine */}
+                {(engineMode === 'cloud' || engineMode === 'parallel') && (
+                  <div className="p-3.5 rounded-md bg-white border border-slate-200 space-y-2 text-xs">
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-slate-900 inline-flex items-center gap-1.5">
+                        <ScanSearch className="w-3.5 h-3.5 text-slate-700" />
+                        2. Gemini Cloud Vision
+                      </span>
+                      <span className="font-mono text-[11px] text-slate-500">
+                        {cloudPausedByLimit ? 'Paused (429 limit)' : 'gemini-3.5-flash-lite'}
+                      </span>
+                    </div>
+
+                    {cloudPausedByLimit ? (
+                      <div className="flex items-center justify-between gap-2 text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded px-2.5 py-2">
+                        <span>Cloud quota reached. Local Free remains active.</span>
+                        <button
+                          type="button"
+                          onClick={() => handleSwitchEngine('local')}
+                          className="font-semibold underline cursor-pointer shrink-0"
+                        >
+                          Use Local
+                        </button>
+                      </div>
+                    ) : matchedStudent && liveIdentify ? (
+                      <div className="space-y-1">
+                        <div className="font-semibold text-slate-900">
+                          {matchedStudent.studentName}{' '}
+                          <span className="font-mono text-teal-800">
+                            Roll {matchedStudent.rollNumber} ({liveIdentify.matchConfidence}%)
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-slate-600">
+                          Meal: {liveIdentify.mealItems.length > 0 ? liveIdentify.mealItems.join(', ') : 'None visible'}
+                          {' · '}Score {liveIdentify.mealQualityScore}/100 ({liveIdentify.mealStatus})
+                        </div>
+                      </div>
+                    ) : liveIdentify ? (
+                      <div className="space-y-1 text-[11px] text-slate-600">
+                        <p>
+                          <strong>Meal:</strong>{' '}
+                          {liveIdentify.mealItems.length > 0 ? liveIdentify.mealItems.join(', ') : 'None visible'}
+                          {' · '}
+                          <span className="font-mono">{liveIdentify.platesWithFood} filled plate(s)</span>
+                          {' · '}
+                          Score {liveIdentify.mealQualityScore}/100 ({liveIdentify.mealStatus})
+                        </p>
+                        <p className="text-slate-500">{liveIdentify.matchReason}</p>
+                      </div>
+                    ) : (
+                      <p className="text-[11px] text-slate-500">
+                        Waiting for cloud scan (runs every 15s on scene change or click Scan Now).
+                      </p>
+                    )}
+                  </div>
+                )}
+              </div>
             </section>
           )}
 
@@ -1545,6 +2179,15 @@ export function VisionConsole({
           )}
         </div>
       </div>
+
+      <RateLimitModal
+        open={rateLimitOpen}
+        message={rateLimitMessage}
+        currentEngine={engineMode}
+        onSwitchEngine={handleSwitchEngine}
+        onOpenTraining={onOpenTraining}
+        onClose={() => setRateLimitOpen(false)}
+      />
     </div>
   );
 }

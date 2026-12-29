@@ -207,3 +207,84 @@ export interface UserProfileRecord {
   createdAt?: unknown;
   updatedAt?: unknown;
 }
+
+export type DetectionEngine = 'local' | 'parallel' | 'cloud';
+
+export interface LocalFaceStudentMeta {
+  gender?: StudentGender;
+  age?: number;
+  className?: string;
+  section?: string;
+  gradeGroup?: GradeGroup;
+  guardianName?: string;
+}
+
+export interface LocalFaceSample {
+  id: string;
+  rosterId: string;
+  studentName: string;
+  rollNumber: string;
+  studentMeta?: LocalFaceStudentMeta;
+  thumbUrl: string;
+  descriptor: number[];
+  source: 'roster' | 'camera' | 'upload';
+  createdAt: string;
+}
+
+export interface LocalMealClass {
+  id: string;
+  label: string;
+  isFilledPlate: boolean;
+  status: InspectionStatus;
+  createdAt: string;
+}
+
+export interface LocalMealSample {
+  id: string;
+  classId: string;
+  classLabel: string;
+  thumbUrl: string;
+  vector: number[];
+  createdAt: string;
+}
+
+export interface LocalMealPrediction {
+  classId: string;
+  label: string;
+  confidence: number;
+  isFilledPlate: boolean;
+  status: InspectionStatus;
+  scores: Array<{ classId: string; label: string; score: number }>;
+}
+
+export interface LocalIdentifyResult {
+  matchedStudentId: string;
+  matchedStudentName: string;
+  matchConfidence: number;
+  distance: number;
+  matchReason: string;
+  facesDetected: number;
+  studentBox?: [number, number, number, number];
+  mealPrediction: LocalMealPrediction | null;
+  inferenceMs: number;
+}
+
+export interface LocalSchoolMeta {
+  name: string;
+  schoolCode: string;
+  district: string;
+  block: string;
+  deviceId: string;
+  enrolledPrimary: number;
+  enrolledUpperPrimary: number;
+}
+
+export interface LocalTrainingBundle {
+  version: number;
+  exportedAt: string;
+  schoolMeta?: LocalSchoolMeta;
+  faceSamples: LocalFaceSample[];
+  mealClasses: LocalMealClass[];
+  mealSamples: LocalMealSample[];
+}
+

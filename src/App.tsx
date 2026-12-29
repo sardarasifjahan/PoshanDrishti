@@ -1,13 +1,17 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
-import { AlertTriangle, CheckCircle2, Info, LogOut, X } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Info, LogOut, RefreshCw, Volume2, VolumeX, WifiOff, X } from 'lucide-react';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { VisionConsole } from './components/VisionConsole';
 import { AlertsPanel } from './components/AlertsPanel';
 import { AttendancePanel } from './components/AttendancePanel';
 import { HardwareBlueprint } from './components/HardwareBlueprint';
 import { NutritionAnalytics } from './components/NutritionAnalytics';
+import { SideBySideTrainer } from './components/SideBySideTrainer';
+import { PWAInstallButton } from './components/PWAInstallButton';
 import { ADMIN_EMAIL } from './data/presets';
+import { LANG_OPTIONS, UI_STRINGS, type AppLang } from './lib/i18n';
+import { flushOfflineQueue, getPendingQueue } from './lib/offlineQueue';
 import { auth, signInWithGoogle, signOutUser } from './lib/firebase';
 import {
   ensureUserProfile,
@@ -27,7 +31,7 @@ import type {
   StudentRosterRecord,
 } from './types/poshan';
 
-type ActiveTab = 'station' | 'nutrition' | 'alerts' | 'attendance' | 'device';
+type ActiveTab = 'station' | 'training' | 'nutrition' | 'alerts' | 'attendance' | 'device';
 
 interface ToastMessage {
   id: number;
@@ -49,6 +53,56 @@ function DashboardShell() {
 
   const [toast, setToast] = useState<ToastMessage | null>(null);
   const [authBusy, setAuthBusy] = useState(false);
+  const [trainingVersion, setTrainingVersion] = useState(0);
+
+  const [lang, setLang] = useState<AppLang>(() => {
+    try {
+      const saved = localStorage.getItem('poshandrishti_lang');
+      if (saved === 'en' || saved === 'hi' || saved === 'bn') return saved;
+    } catch {
+      // ignore storage errors
+    }
+    return 'en';
+  });
+  const [voiceEnabled, setVoiceEnabled] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('poshandrishti_voice') !== 'off';
+    } catch {
+      return true;
+    }
+  });
+  const [isOnline, setIsOnline] = useState<boolean>(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true
+  );
+  const [pendingSyncCount, setPendingSyncCount] = useState<number>(0);
+  const [syncingQueue, setSyncingQueue] = useState<boolean>(false);
+
+  const t = UI_STRINGS[lang];
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('poshandrishti_lang', lang);
+    } catch {
+      // ignore storage errors
+    }
+  }, [lang]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('poshandrishti_voice', voiceEnabled ? 'on' : 'off');
+    } catch {
+      // ignore storage errors
+    }
+  }, [voiceEnabled]);
+
+  const refreshQueueCount = useCallback(async () => {
+    const items = await getPendingQueue();
+    setPendingSyncCount(items.length);
+  }, []);
+
+  useEffect(() => {
+    void refreshQueueCount();
+  }, [refreshQueueCount]);
 
   const notify = (tone: 'success' | 'error' | 'info', text: string) => {
     setToast({ id: Date.now(), tone, text });
@@ -107,6 +161,51 @@ function DashboardShell() {
     };
   }, [authReady, uid, isAdmin]);
 
+  const handleFlushQueue = useCallback(
+    async (silent = false) => {
+      if (!uid) return;
+      setSyncingQueue(true);
+      try {
+        const res = await flushOfflineQueue(uid, school, studentMeals);
+        setPendingSyncCount(res.remaining);
+        if (res.synced > 0) {
+          notify('success', `Synced ${res.synced} offline record(s) to cloud.`);
+        } else if (!silent && res.remaining === 0) {
+          notify('info', 'All records are up to date.');
+        } else if (!silent && res.failed > 0) {
+          notify('error', `${res.failed} record(s) could not sync yet. Will retry when online.`);
+        }
+      } finally {
+        setSyncingQueue(false);
+      }
+    },
+    [uid, school, studentMeals]
+  );
+
+  useEffect(() => {
+    const onOnline = () => {
+      setIsOnline(true);
+      notify('info', 'Back online. Syncing queued records...');
+      void handleFlushQueue(true);
+    };
+    const onOffline = () => {
+      setIsOnline(false);
+      notify('info', 'Offline mode active. New records will queue locally.');
+    };
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, [handleFlushQueue]);
+
+  useEffect(() => {
+    if (isOnline && uid && pendingSyncCount > 0) {
+      void handleFlushQueue(true);
+    }
+  }, [isOnline, uid]);
+
   const handleSignIn = async () => {
     setAuthBusy(true);
     try {
@@ -140,18 +239,19 @@ function DashboardShell() {
             PoshanDrishti
           </button>
 
-          {/* Zone 2: 4 clean single-line nav links */}
-          <nav className="flex items-center gap-5 sm:gap-7 overflow-x-auto no-scrollbar">
+          {/* Zone 2: Clean single-line nav links */}
+          <nav className="flex items-center gap-4 sm:gap-6 overflow-x-auto no-scrollbar">
             {(
               [
-                { id: 'station', label: 'Live Station' },
-                { id: 'nutrition', label: 'Nutrition' },
+                { id: 'station', label: t.navStation },
+                { id: 'training', label: t.navTraining },
+                { id: 'nutrition', label: t.navNutrition },
                 {
                   id: 'alerts',
-                  label: openAlertsCount > 0 ? `Alerts (${openAlertsCount})` : 'Alerts',
+                  label: openAlertsCount > 0 ? `${t.navAlerts} (${openAlertsCount})` : t.navAlerts,
                 },
-                { id: 'attendance', label: 'Attendance' },
-                { id: 'device', label: 'Device' },
+                { id: 'attendance', label: t.navAttendance },
+                { id: 'device', label: t.navDevice },
               ] as const
             ).map((tab) => {
               const active = activeTab === tab.id;
@@ -172,15 +272,44 @@ function DashboardShell() {
             })}
           </nav>
 
-          {/* Zone 3: 1 primary action */}
-          <div className="shrink-0">
+          {/* Zone 3: Language, Voice, Install, Auth */}
+          <div className="flex items-center gap-2 shrink-0">
+            <select
+              aria-label="Language"
+              value={lang}
+              onChange={(e) => setLang(e.target.value as AppLang)}
+              className="text-xs font-medium bg-white border border-slate-300 rounded-md px-2 py-1.5 text-slate-700 cursor-pointer"
+            >
+              {LANG_OPTIONS.map((opt) => (
+                <option key={opt.id} value={opt.id}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+
+            <button
+              type="button"
+              onClick={() => setVoiceEnabled((v) => !v)}
+              aria-label={voiceEnabled ? t.voiceOn : t.voiceOff}
+              title={voiceEnabled ? t.voiceOn : t.voiceOff}
+              className={`p-2 rounded-md border transition-colors cursor-pointer shrink-0 ${
+                voiceEnabled
+                  ? 'bg-teal-50 border-teal-200 text-teal-800 hover:bg-teal-100'
+                  : 'bg-white border-slate-300 text-slate-400 hover:text-slate-700'
+              }`}
+            >
+              {voiceEnabled ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
+            </button>
+
+            <PWAInstallButton label={t.installApp} />
+
             {user ? (
               <button
                 type="button"
                 onClick={handleSignOut}
-                className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                className="inline-flex items-center gap-2 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
-                <span className="max-w-[110px] truncate hidden sm:inline">
+                <span className="max-w-[90px] truncate hidden md:inline">
                   {user.displayName || user.email}
                 </span>
                 <LogOut className="w-3.5 h-3.5" />
@@ -190,13 +319,48 @@ function DashboardShell() {
                 type="button"
                 disabled={authBusy}
                 onClick={handleSignIn}
-                className="px-4 py-2 text-xs font-semibold text-white bg-teal-700 rounded-md hover:bg-teal-800 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                className="px-3.5 py-1.5 text-xs font-semibold text-white bg-teal-700 rounded-md hover:bg-teal-800 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
-                {authBusy ? 'Signing in...' : 'Sign In'}
+                {authBusy ? '...' : t.signIn}
               </button>
             )}
           </div>
         </div>
+
+        {/* Quiet Offline / Pending Sync Bar (only shown when offline or records queued) */}
+        {(!isOnline || pendingSyncCount > 0) && (
+          <div
+            className={`px-4 sm:px-6 py-2 border-t text-xs flex flex-wrap items-center justify-between gap-2 ${
+              !isOnline
+                ? 'bg-amber-50 border-amber-200 text-amber-900'
+                : 'bg-teal-50 border-teal-200 text-teal-900'
+            }`}
+          >
+            <div className="flex items-center gap-2">
+              {!isOnline ? (
+                <WifiOff className="w-3.5 h-3.5 shrink-0" />
+              ) : (
+                <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${syncingQueue ? 'animate-spin' : ''}`} />
+              )}
+              <span>
+                {!isOnline ? `${t.offlineLabel} · ` : ''}
+                {pendingSyncCount > 0
+                  ? `${pendingSyncCount} ${t.pendingSync} record(s) queued locally`
+                  : 'Local face & meal detection continues working offline.'}
+              </span>
+            </div>
+            {isOnline && pendingSyncCount > 0 && uid && (
+              <button
+                type="button"
+                disabled={syncingQueue}
+                onClick={() => void handleFlushQueue(false)}
+                className="px-2.5 py-1 text-[11px] font-semibold bg-teal-700 text-white rounded hover:bg-teal-800 disabled:opacity-60 cursor-pointer whitespace-nowrap"
+              >
+                {t.syncNow}
+              </button>
+            )}
+          </div>
+        )}
       </header>
 
       {/* Main Content */}
@@ -208,7 +372,24 @@ function DashboardShell() {
             recentInspections={inspections}
             roster={roster}
             studentMeals={studentMeals}
+            trainingVersion={trainingVersion}
+            lang={lang}
+            voiceEnabled={voiceEnabled}
+            onQueueChanged={refreshQueueCount}
+            onOpenTraining={() => setActiveTab('training')}
             onRequireSignIn={handleSignIn}
+            onNotify={notify}
+          />
+        )}
+        {activeTab === 'training' && (
+          <SideBySideTrainer
+            userUid={uid}
+            school={school}
+            roster={roster}
+            onRequireSignIn={handleSignIn}
+            onGoToRoster={() => setActiveTab('attendance')}
+            onGoToStation={() => setActiveTab('station')}
+            onTrainingChanged={() => setTrainingVersion((v) => v + 1)}
             onNotify={notify}
           />
         )}
@@ -254,7 +435,7 @@ function DashboardShell() {
       {/* Minimal Footer */}
       <footer className="border-t border-slate-200 bg-white mt-auto">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 py-4 flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-slate-500">
-          <span>PoshanDrishti · PM POSHAN Mid-Day Meal Monitoring Console</span>
+          <span>{t.footerSub}</span>
           <span>Computer Vision · IoT Edge Telemetry · District Authority Alerts</span>
         </div>
       </footer>
