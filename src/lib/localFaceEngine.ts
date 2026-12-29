@@ -66,11 +66,44 @@ export interface ExtractedFaceResult {
   box: [number, number, number, number] | null;
   facesDetected: number;
   score: number;
+  ear?: number | null;
 }
 
-export async function extractFaceDescriptor(
+export interface RawDetectedFaceItem {
+  descriptor: number[];
+  box: [number, number, number, number];
+  score: number;
+  ear: number | null;
+}
+
+function pointDist(p1: { x: number; y: number }, p2: { x: number; y: number }): number {
+  return Math.hypot(p1.x - p2.x, p1.y - p2.y);
+}
+
+function computeEyeAspectRatio(pts: Array<{ x: number; y: number }>): number | null {
+  if (pts.length < 6) return null;
+  const v1 = pointDist(pts[1], pts[5]);
+  const v2 = pointDist(pts[2], pts[4]);
+  const h = pointDist(pts[0], pts[3]);
+  if (h <= 0.001) return null;
+  return (v1 + v2) / (2 * h);
+}
+
+function getAverageEar(landmarks: { getLeftEye?: () => Array<{ x: number; y: number }>; getRightEye?: () => Array<{ x: number; y: number }> } | undefined): number | null {
+  if (!landmarks?.getLeftEye || !landmarks?.getRightEye) return null;
+  try {
+    const left = computeEyeAspectRatio(landmarks.getLeftEye());
+    const right = computeEyeAspectRatio(landmarks.getRightEye());
+    if (left !== null && right !== null) return (left + right) / 2;
+    return left ?? right ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export async function extractAllFaceDescriptors(
   source: string | HTMLImageElement | HTMLVideoElement | HTMLCanvasElement
-): Promise<ExtractedFaceResult> {
+): Promise<RawDetectedFaceItem[]> {
   await ensureFaceModelsLoaded();
   const input = typeof source === 'string' ? await loadImageElement(source) : source;
   const width =
@@ -88,7 +121,7 @@ export async function extractFaceDescriptor(
 
   const detectorOpts = new faceapi.TinyFaceDetectorOptions({
     inputSize: 320,
-    scoreThreshold: 0.4,
+    scoreThreshold: 0.36,
   });
 
   const detections = await faceapi
@@ -97,21 +130,40 @@ export async function extractFaceDescriptor(
     .withFaceDescriptors();
 
   if (!detections || detections.length === 0) {
-    return { descriptor: null, box: null, facesDetected: 0, score: 0 };
+    return [];
   }
 
-  // Pick largest/highest-confidence foreground face
-  const best = [...detections].sort((a, b) => {
-    const areaA = a.detection.box.width * a.detection.box.height;
-    const areaB = b.detection.box.width * b.detection.box.height;
+  return [...detections]
+    .sort((a, b) => a.detection.box.x - b.detection.box.x)
+    .map((det) => ({
+      descriptor: Array.from(det.descriptor),
+      box: normalizeBox(det.detection.box, width, height),
+      score: det.detection.score,
+      ear: getAverageEar(det.landmarks),
+    }));
+}
+
+export async function extractFaceDescriptor(
+  source: string | HTMLImageElement | HTMLVideoElement | HTMLCanvasElement
+): Promise<ExtractedFaceResult> {
+  const all = await extractAllFaceDescriptors(source);
+  if (all.length === 0) {
+    return { descriptor: null, box: null, facesDetected: 0, score: 0, ear: null };
+  }
+
+  // Pick largest foreground face
+  const best = [...all].sort((a, b) => {
+    const areaA = (a.box[2] - a.box[0]) * (a.box[3] - a.box[1]);
+    const areaB = (b.box[2] - b.box[0]) * (b.box[3] - b.box[1]);
     return areaB - areaA;
   })[0];
 
   return {
-    descriptor: Array.from(best.descriptor),
-    box: normalizeBox(best.detection.box, width, height),
-    facesDetected: detections.length,
-    score: best.detection.score,
+    descriptor: best.descriptor,
+    box: best.box,
+    facesDetected: all.length,
+    score: best.score,
+    ear: best.ear,
   };
 }
 

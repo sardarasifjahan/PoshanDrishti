@@ -8,6 +8,8 @@ import { AttendancePanel } from './components/AttendancePanel';
 import { HardwareBlueprint } from './components/HardwareBlueprint';
 import { NutritionAnalytics } from './components/NutritionAnalytics';
 import { SideBySideTrainer } from './components/SideBySideTrainer';
+import { KitchenOpsPanel } from './components/KitchenOpsPanel';
+import { DistrictPanel } from './components/DistrictPanel';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { ADMIN_EMAIL } from './data/presets';
 import { LANG_OPTIONS, UI_STRINGS, type AppLang } from './lib/i18n';
@@ -19,6 +21,7 @@ import {
   subscribeAttendanceLogs,
   subscribeInspections,
   subscribeSchool,
+  subscribeSchools,
   subscribeStudentMeals,
   subscribeStudentRoster,
 } from './lib/firestoreService';
@@ -29,9 +32,10 @@ import type {
   SchoolRecord,
   StudentMealRecord,
   StudentRosterRecord,
+  WorkspaceRole,
 } from './types/poshan';
 
-type ActiveTab = 'station' | 'training' | 'nutrition' | 'alerts' | 'attendance' | 'device';
+type ActiveTab = 'station' | 'training' | 'kitchen' | 'nutrition' | 'alerts' | 'attendance' | 'district' | 'device';
 
 interface ToastMessage {
   id: number;
@@ -45,6 +49,8 @@ function DashboardShell() {
   const [user, setUser] = useState<User | null>(null);
 
   const [school, setSchool] = useState<SchoolRecord | null>(null);
+  const [schools, setSchools] = useState<SchoolRecord[]>([]);
+  const [selectedSchoolId, setSelectedSchoolId] = useState<string>('');
   const [inspections, setInspections] = useState<InspectionRecord[]>([]);
   const [alerts, setAlerts] = useState<AlertRecord[]>([]);
   const [attendanceLogs, setAttendanceLogs] = useState<AttendanceLogRecord[]>([]);
@@ -54,6 +60,24 @@ function DashboardShell() {
   const [toast, setToast] = useState<ToastMessage | null>(null);
   const [authBusy, setAuthBusy] = useState(false);
   const [trainingVersion, setTrainingVersion] = useState(0);
+  const [, setKitchenVersion] = useState(0);
+  const [role, setRole] = useState<WorkspaceRole>(() => {
+    try {
+      const saved = localStorage.getItem('poshandrishti_role');
+      if (saved === 'helper' || saved === 'headmaster' || saved === 'district_officer') return saved;
+    } catch {
+      // ignore storage errors
+    }
+    return 'headmaster';
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('poshandrishti_role', role);
+    } catch {
+      // ignore storage errors
+    }
+  }, [role]);
 
   const [lang, setLang] = useState<AppLang>(() => {
     try {
@@ -126,6 +150,8 @@ function DashboardShell() {
         }
       } else {
         setSchool(null);
+        setSchools([]);
+        setSelectedSchoolId('');
         setInspections([]);
         setAlerts([]);
         setAttendanceLogs([]);
@@ -145,6 +171,7 @@ function DashboardShell() {
       notify('error', `Sync notice: ${err.message.slice(0, 120)}`);
     };
     const unsubSchool = subscribeSchool(uid, setSchool, handleSubError);
+    const unsubSchools = subscribeSchools(uid, isAdmin, setSchools, handleSubError);
     const unsubInsp = subscribeInspections(uid, setInspections, handleSubError);
     const unsubAlerts = subscribeAlerts(uid, isAdmin, setAlerts, handleSubError);
     const unsubAtt = subscribeAttendanceLogs(uid, setAttendanceLogs, handleSubError);
@@ -153,6 +180,7 @@ function DashboardShell() {
 
     return () => {
       unsubSchool();
+      unsubSchools();
       unsubInsp();
       unsubAlerts();
       unsubAtt();
@@ -160,6 +188,9 @@ function DashboardShell() {
       unsubRoster();
     };
   }, [authReady, uid, isAdmin]);
+
+  const activeSchool =
+    (selectedSchoolId && schools.find((s) => s.id === selectedSchoolId)) || school || schools[0] || null;
 
   const handleFlushQueue = useCallback(
     async (silent = false) => {
@@ -245,12 +276,14 @@ function DashboardShell() {
               [
                 { id: 'station', label: t.navStation },
                 { id: 'training', label: t.navTraining },
+                { id: 'kitchen', label: t.navKitchen },
                 { id: 'nutrition', label: t.navNutrition },
                 {
                   id: 'alerts',
                   label: openAlertsCount > 0 ? `${t.navAlerts} (${openAlertsCount})` : t.navAlerts,
                 },
                 { id: 'attendance', label: t.navAttendance },
+                { id: 'district', label: t.navDistrict },
                 { id: 'device', label: t.navDevice },
               ] as const
             ).map((tab) => {
@@ -368,7 +401,7 @@ function DashboardShell() {
         {activeTab === 'station' && (
           <VisionConsole
             userUid={uid}
-            school={school}
+            school={activeSchool}
             recentInspections={inspections}
             roster={roster}
             studentMeals={studentMeals}
@@ -384,7 +417,7 @@ function DashboardShell() {
         {activeTab === 'training' && (
           <SideBySideTrainer
             userUid={uid}
-            school={school}
+            school={activeSchool}
             roster={roster}
             onRequireSignIn={handleSignIn}
             onGoToRoster={() => setActiveTab('attendance')}
@@ -393,10 +426,20 @@ function DashboardShell() {
             onNotify={notify}
           />
         )}
+        {activeTab === 'kitchen' && (
+          <KitchenOpsPanel
+            school={activeSchool}
+            attendanceLogs={attendanceLogs}
+            studentMeals={studentMeals}
+            inspections={inspections}
+            onDataChanged={() => setKitchenVersion((v) => v + 1)}
+            onNotify={notify}
+          />
+        )}
         {activeTab === 'nutrition' && (
           <NutritionAnalytics
             userUid={uid}
-            school={school}
+            school={activeSchool}
             inspections={inspections}
             onRequireSignIn={handleSignIn}
             onGoToStation={() => setActiveTab('station')}
@@ -405,7 +448,7 @@ function DashboardShell() {
         {activeTab === 'alerts' && (
           <AlertsPanel
             userUid={uid}
-            school={school}
+            school={activeSchool}
             alerts={alerts}
             onRequireSignIn={handleSignIn}
             onNotify={notify}
@@ -414,7 +457,7 @@ function DashboardShell() {
         {activeTab === 'attendance' && (
           <AttendancePanel
             userUid={uid}
-            school={school}
+            school={activeSchool}
             logs={attendanceLogs}
             studentMeals={studentMeals}
             roster={roster}
@@ -422,10 +465,26 @@ function DashboardShell() {
             onNotify={notify}
           />
         )}
+        {activeTab === 'district' && (
+          <DistrictPanel
+            userUid={uid}
+            role={role}
+            onChangeRole={setRole}
+            activeSchool={activeSchool}
+            schools={schools}
+            onSelectSchool={setSelectedSchoolId}
+            inspections={inspections}
+            attendanceLogs={attendanceLogs}
+            studentMeals={studentMeals}
+            alerts={alerts}
+            onRequireSignIn={handleSignIn}
+            onNotify={notify}
+          />
+        )}
         {activeTab === 'device' && (
           <HardwareBlueprint
             userUid={uid}
-            school={school}
+            school={activeSchool}
             onRequireSignIn={handleSignIn}
             onNotify={notify}
           />

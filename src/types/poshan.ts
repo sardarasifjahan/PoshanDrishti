@@ -288,3 +288,124 @@ export interface LocalTrainingBundle {
   mealSamples: LocalMealSample[];
 }
 
+export type WorkspaceRole = 'helper' | 'headmaster' | 'district_officer';
+
+export type DayOfWeekKey = 'Mon' | 'Tue' | 'Wed' | 'Thu' | 'Fri' | 'Sat';
+
+export interface WeeklyMenuDay {
+  day: DayOfWeekKey;
+  mealTitle: string;
+  requiredItems: string[];
+  targetCaloriesPrimary: number;
+  targetProteinPrimaryG: number;
+  targetCaloriesUpper: number;
+  targetProteinUpperG: number;
+  minWeightPrimaryG: number;
+  minWeightUpperG: number;
+}
+
+export interface WeeklyMenuPlan {
+  schoolId: string;
+  days: WeeklyMenuDay[];
+  updatedAt: string;
+}
+
+export interface MenuVerificationResult {
+  day: DayOfWeekKey;
+  expectedTitle: string;
+  matchedItems: string[];
+  missingItems: string[];
+  weightShortfallG: number;
+  calorieShortfall: number;
+  proteinShortfallG: number;
+  compliant: boolean;
+  warnings: string[];
+}
+
+export type RationUnit = 'kg' | 'L' | 'cyl';
+
+export interface RationStockItem {
+  id: string;
+  name: string;
+  unit: RationUnit;
+  openingQty: number;
+  currentQty: number;
+  minThreshold: number;
+  perPrimaryStudent: number;
+  perUpperStudent: number;
+  lastUpdated: string;
+}
+
+export interface RationTransaction {
+  id: string;
+  schoolId: string;
+  itemId: string;
+  itemName: string;
+  type: 'DEDUCT' | 'RESTOCK';
+  qty: number;
+  unit: RationUnit;
+  note: string;
+  dateKey: string;
+  createdAt: string;
+}
+
+export interface HygieneChecklistItem {
+  id: string;
+  label: string;
+  checked: boolean;
+}
+
+export interface HygieneLogRecord {
+  id: string;
+  schoolId: string;
+  schoolName: string;
+  ownerId: string;
+  dateKey: string;
+  inspectorName: string;
+  items: HygieneChecklistItem[];
+  scorePct: number;
+  notes: string;
+  photoThumbUrl: string;
+  createdAt?: unknown;
+}
+
+export type FrameQualityIssue = 'TOO_DARK' | 'OVEREXPOSED' | 'BLURRY' | 'FACE_TOO_SMALL' | 'FACE_CLIPPED';
+
+export interface FrameQualityResult {
+  ok: boolean;
+  brightness: number;
+  sharpness: number;
+  issues: FrameQualityIssue[];
+  message: string;
+}
+
+export type LivenessStatus = 'LIVE' | 'UNCERTAIN' | 'SPOOF_RISK';
+
+export interface LivenessCheckResult {
+  status: LivenessStatus;
+  score: number;
+  blinkDetected: boolean;
+  motionDelta: number;
+  glareRatio: number;
+  ear: number | null;
+  reason: string;
+}
+
+export interface MultiFaceDetectionItem {
+  id: string;
+  box: [number, number, number, number];
+  descriptor: number[];
+  score: number;
+  ear: number | null;
+  matchedRosterId: string;
+  matchedName: string;
+  rollNumber: string;
+  confidence: number;
+  distance: number;
+  isDuplicateToday: boolean;
+  livenessStatus: LivenessStatus;
+}
+
+export type ExportPeriod = 'daily' | 'weekly' | 'monthly';
+
+

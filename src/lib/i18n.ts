@@ -9,9 +9,11 @@ export const LANG_OPTIONS: Array<{ id: AppLang; label: string; speechLocale: str
 export interface UiStrings {
   navStation: string;
   navTraining: string;
+  navKitchen: string;
   navNutrition: string;
   navAlerts: string;
   navAttendance: string;
+  navDistrict: string;
   navDevice: string;
   signIn: string;
   installApp: string;
@@ -33,6 +35,8 @@ export interface UiStrings {
   matchSensitivity: string;
   strictLabel: string;
   fastLabel: string;
+  queueMode: string;
+  singleStudent: string;
   footerSub: string;
 }
 
@@ -40,9 +44,11 @@ export const UI_STRINGS: Record<AppLang, UiStrings> = {
   en: {
     navStation: 'Live Station',
     navTraining: 'Training',
+    navKitchen: 'Kitchen',
     navNutrition: 'Nutrition',
     navAlerts: 'Alerts',
     navAttendance: 'Attendance',
+    navDistrict: 'District',
     navDevice: 'Device',
     signIn: 'Sign In',
     installApp: 'Install App',
@@ -64,14 +70,18 @@ export const UI_STRINGS: Record<AppLang, UiStrings> = {
     matchSensitivity: 'Face Match Cutoff',
     strictLabel: 'Strict',
     fastLabel: 'Fast',
+    queueMode: 'Queue Mode (Multi)',
+    singleStudent: 'Single Student',
     footerSub: 'PoshanDrishti · PM POSHAN Mid-Day Meal Monitoring Console',
   },
   hi: {
     navStation: 'लाइव केंद्र',
     navTraining: 'प्रशिक्षण',
+    navKitchen: 'रसोई',
     navNutrition: 'पोषण',
     navAlerts: 'चेतावनी',
     navAttendance: 'उपस्थिति',
+    navDistrict: 'ज़िला',
     navDevice: 'उपकरण',
     signIn: 'साइन इन',
     installApp: 'ऐप इंस्टॉल',
@@ -93,14 +103,18 @@ export const UI_STRINGS: Record<AppLang, UiStrings> = {
     matchSensitivity: 'चेहरा मिलान सीमा',
     strictLabel: 'सख्त',
     fastLabel: 'तेज़',
+    queueMode: 'कतार मोड (कई छात्र)',
+    singleStudent: 'एक छात्र',
     footerSub: 'पोषणदृष्टि · पीएम पोषण मध्याह्न भोजन निगरानी प्रणाली',
   },
   bn: {
     navStation: 'লাইভ কেন্দ্র',
     navTraining: 'প্রশিক্ষণ',
+    navKitchen: 'রান্নাঘর',
     navNutrition: 'পুষ্টি',
     navAlerts: 'সতর্কতা',
     navAttendance: 'উপস্থিতি',
+    navDistrict: 'জেলা',
     navDevice: 'ডিভাইস',
     signIn: 'সাইন ইন',
     installApp: 'অ্যাপ ইনস্টল',
@@ -122,6 +136,8 @@ export const UI_STRINGS: Record<AppLang, UiStrings> = {
     matchSensitivity: 'মুখ মেলানোর সীমা',
     strictLabel: 'কঠোর',
     fastLabel: 'দ্রুত',
+    queueMode: 'লাইন মোড (একাধিক)',
+    singleStudent: 'একজন ছাত্র',
     footerSub: 'পোষণদৃষ্টি · পিএম পোষণ মিড-ডে মিল পর্যবেক্ষণ ব্যবস্থা',
   },
 };
@@ -164,3 +180,45 @@ export function formatSpokenAlert(lang: AppLang, status: 'WARNING' | 'CRITICAL',
     ? `Critical alert: ${title || 'Check meal hygiene or safety immediately.'}`
     : `Warning: ${title || 'Review meal quality reading.'}`;
 }
+
+export function formatSpokenDuplicate(lang: AppLang, studentName: string): string {
+  if (lang === 'hi') {
+    return `${studentName} की आज की हाज़िरी पहले ही दर्ज है।`;
+  }
+  if (lang === 'bn') {
+    return `${studentName}-এর আজকের উপস্থিতি আগেই নথিভুক্ত হয়েছে।`;
+  }
+  return `${studentName} is already recorded for today's meal.`;
+}
+
+export function formatSpokenQualityCue(
+  lang: AppLang,
+  issue: 'TOO_DARK' | 'OVEREXPOSED' | 'BLURRY' | 'FACE_TOO_SMALL' | 'FACE_CLIPPED'
+): string {
+  if (lang === 'hi') {
+    if (issue === 'TOO_DARK') return 'रोशनी कम है, कृपया लाइट बढ़ाएं।';
+    if (issue === 'OVEREXPOSED') return 'रोशनी बहुत तेज है, कैमरा थोड़ा घुमाएं।';
+    if (issue === 'BLURRY') return 'छवि धुंधली है, कृपया कैमरा स्थिर रखें।';
+    if (issue === 'FACE_TOO_SMALL') return 'चेहरा बहुत दूर है, कृपया थोड़ा पास आएं।';
+    return 'चेहरा फ्रेम से बाहर जा रहा है, बीच में खड़े हों।';
+  }
+  if (lang === 'bn') {
+    if (issue === 'TOO_DARK') return 'আলো কম, অনুগ্রহ করে আলো বাড়ান।';
+    if (issue === 'OVEREXPOSED') return 'আলো বেশি, ক্যামেরা একটু ঘোরান।';
+    if (issue === 'BLURRY') return 'ছবি ঝাপসা, ক্যামেরা স্থির রাখুন।';
+    if (issue === 'FACE_TOO_SMALL') return 'মুখ অনেক দূরে, একটু কাছে আসুন।';
+    return 'মুখ ফ্রেমের বাইরে যাচ্ছে, মাঝখানে দাঁড়ান।';
+  }
+  if (issue === 'TOO_DARK') return 'Scene is too dark. Please improve lighting.';
+  if (issue === 'OVEREXPOSED') return 'Scene is too bright. Adjust camera angle.';
+  if (issue === 'BLURRY') return 'Image is blurry. Please hold the camera steady.';
+  if (issue === 'FACE_TOO_SMALL') return 'Face is too far. Please step closer to the camera.';
+  return 'Face is near the edge. Center inside the camera frame.';
+}
+
+export function formatSpokenSpoofWarning(lang: AppLang): string {
+  if (lang === 'hi') return 'सावधान: कृपया असली व्यक्ति कैमरे के सामने आएं, फ़ोटो नहीं।';
+  if (lang === 'bn') return 'সতর্কতা: ছবি নয়, অনুগ্রহ করে আসল ছাত্র ক্যামেরার সামনে আসুন।';
+  return 'Liveness warning: please present a live person, not a photo or screen.';
+}
+

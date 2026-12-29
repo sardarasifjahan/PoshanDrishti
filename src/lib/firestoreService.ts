@@ -117,6 +117,70 @@ export function subscribeSchool(
   );
 }
 
+export function subscribeSchools(
+  uid: string,
+  isAdmin: boolean,
+  onData: (schools: SchoolRecord[]) => void,
+  onError?: (err: Error) => void
+): Unsubscribe {
+  const path = 'schools';
+  const q = isAdmin
+    ? query(collection(db, path), limit(40))
+    : query(collection(db, path), where('ownerId', '==', uid), limit(20));
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const rows: SchoolRecord[] = snapshot.docs.map((d) => ({
+        id: d.id,
+        ...(d.data() as Omit<SchoolRecord, 'id'>),
+      }));
+      rows.sort((a, b) => a.name.localeCompare(b.name));
+      onData(rows);
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, path);
+      } catch (wrapped) {
+        onError?.(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+      }
+    }
+  );
+}
+
+export async function createAdditionalSchool(
+  uid: string,
+  input: {
+    name: string;
+    schoolCode: string;
+    district: string;
+    block: string;
+    enrolledPrimary: number;
+    enrolledUpperPrimary: number;
+    deviceId: string;
+  }
+): Promise<SchoolRecord> {
+  const schoolId = makeDocId('sch');
+  const path = `schools/${schoolId}`;
+  try {
+    const payload = {
+      schoolCode: cleanId(input.schoolCode).slice(0, 40),
+      name: clampStr(input.name, 140),
+      district: clampStr(input.district, 80),
+      block: clampStr(input.block, 80),
+      enrolledPrimary: clampInt(input.enrolledPrimary, 0, 5000),
+      enrolledUpperPrimary: clampInt(input.enrolledUpperPrimary, 0, 5000),
+      deviceId: cleanId(input.deviceId).slice(0, 48),
+      ownerId: cleanId(uid),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    await setDoc(doc(db, 'schools', schoolId), payload);
+    return { id: schoolId, ...payload };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
 export function subscribeInspections(
   uid: string,
   onData: (items: InspectionRecord[]) => void,

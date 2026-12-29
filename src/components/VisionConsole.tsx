@@ -55,13 +55,39 @@ import {
   saveInspectionBundle,
   upsertTodayStudentMeal,
 } from '../lib/firestoreService';
-import { extractFaceDescriptor, matchFaceDescriptor } from '../lib/localFaceEngine';
+import {
+  extractAllFaceDescriptors,
+  extractFaceDescriptor,
+  matchFaceDescriptor,
+} from '../lib/localFaceEngine';
 import { predictMealLocal } from '../lib/localMealEngine';
 import { loadFaceSamples, loadMealClasses, loadMealSamples } from '../lib/localStore';
-import { formatSpokenAlert, formatSpokenStudentRecorded, UI_STRINGS, type AppLang } from '../lib/i18n';
+import {
+  formatSpokenAlert,
+  formatSpokenDuplicate,
+  formatSpokenQualityCue,
+  formatSpokenSpoofWarning,
+  formatSpokenStudentRecorded,
+  UI_STRINGS,
+  type AppLang,
+} from '../lib/i18n';
 import { speakMessage } from '../lib/voiceAlerts';
 import { enqueueSyncItem } from '../lib/offlineQueue';
+import {
+  analyzeFrameQuality,
+  computeGlareRatio,
+  createLivenessTracker,
+  evaluateLiveness,
+  isStudentAlreadyRecordedToday,
+} from '../lib/visionGuards';
+import { loadLocalWeeklyMenu, verifyMealAgainstMenu } from '../lib/menuVerification';
 import { RateLimitModal } from './RateLimitModal';
+import type {
+  FrameQualityResult,
+  LivenessCheckResult,
+  MenuVerificationResult,
+  MultiFaceDetectionItem,
+} from '../types/poshan';
 
 interface VisionConsoleProps {
   userUid: string | null;
@@ -298,6 +324,21 @@ export function VisionConsole({
   const localInFlightRef = useRef(false);
   const lastScannedSigRef = useRef<{ student: Uint8Array | null; meal: Uint8Array | null } | null>(null);
 
+  // Enhancements: Queue Mode (multi-face), Quality Guard, Liveness & Duplicate Protection
+  const [queueMode, setQueueMode] = useState<boolean>(false);
+  const [livenessGuardOn, setLivenessGuardOn] = useState<boolean>(true);
+  const [duplicateGuardOn, setDuplicateGuardOn] = useState<boolean>(true);
+  const [qualityGuardOn, setQualityGuardOn] = useState<boolean>(true);
+  const [studentQuality, setStudentQuality] = useState<FrameQualityResult | null>(null);
+  const [mealQuality, setMealQuality] = useState<FrameQualityResult | null>(null);
+  const [livenessResult, setLivenessResult] = useState<LivenessCheckResult | null>(null);
+  const [duplicateBlockedName, setDuplicateBlockedName] = useState<string>('');
+  const [queueFaces, setQueueFaces] = useState<MultiFaceDetectionItem[]>([]);
+  const [queueLogging, setQueueLogging] = useState(false);
+  const [menuCheck, setMenuCheck] = useState<MenuVerificationResult | null>(null);
+  const livenessTrackerRef = useRef(createLivenessTracker());
+  const sessionLoggedIdsRef = useRef<Set<string>>(new Set());
+
   useEffect(() => {
     try {
       localStorage.setItem('poshandrishti_engine_mode', engineMode);
@@ -409,6 +450,10 @@ export function VisionConsole({
     matchThreshold,
     lang,
     voiceEnabled,
+    queueMode,
+    livenessGuardOn,
+    duplicateGuardOn,
+    qualityGuardOn,
   });
   liveContextRef.current = {
     studentCamActive,
@@ -430,6 +475,10 @@ export function VisionConsole({
     matchThreshold,
     lang,
     voiceEnabled,
+    queueMode,
+    livenessGuardOn,
+    duplicateGuardOn,
+    qualityGuardOn,
   };
 
   const triggerRateLimitPopup = (message: string, stopAutoIfCloudOnly: boolean) => {
@@ -445,8 +494,10 @@ export function VisionConsole({
     if (localInFlightRef.current) return;
     localInFlightRef.current = true;
     setLocalScanning(true);
+    setDuplicateBlockedName('');
     const t0 = performance.now();
     const ctx = liveContextRef.current;
+    const todayKey = getTodayDateKey();
 
     try {
       const studentSrc = ctx.studentCamActive
@@ -459,19 +510,104 @@ export function VisionConsole({
             : ctx.mealUrl
           : studentSrc;
 
-      const [faceResult, mealPred] = await Promise.all([
+      // 1. Pure-Canvas Camera Quality Guard (brightness & blur)
+      if (ctx.qualityGuardOn) {
+        const [sq, mq] = await Promise.all([
+          analyzeFrameQuality(studentSrc),
+          ctx.layoutMode === 'dual' ? analyzeFrameQuality(mealSrc) : Promise.resolve(null),
+        ]);
+        setStudentQuality(sq);
+        setMealQuality(mq);
+        if (!sq.ok && ctx.voiceEnabled && sq.issues[0]) {
+          speakMessage(formatSpokenQualityCue(ctx.lang, sq.issues[0]), ctx.lang, `qual-${sq.issues[0]}`, 12000);
+        }
+      } else {
+        setStudentQuality(null);
+        setMealQuality(null);
+      }
+
+      // 2. Multi-face detection + meal classification + glare anti-spoof check
+      const [allFaces, mealPred, glareRatio] = await Promise.all([
         ctx.localFaceSamples.length > 0
-          ? extractFaceDescriptor(studentSrc).catch(() => ({
-              descriptor: null,
-              box: null,
-              facesDetected: 0,
-              score: 0,
-            }))
-          : Promise.resolve({ descriptor: null, box: null, facesDetected: 0, score: 0 }),
+          ? extractAllFaceDescriptors(studentSrc).catch(() => [])
+          : Promise.resolve([]),
         ctx.localMealSamples.length > 0
           ? predictMealLocal(mealSrc, ctx.localMealClasses, ctx.localMealSamples).catch(() => null)
           : Promise.resolve(null),
+        ctx.livenessGuardOn ? computeGlareRatio(studentSrc) : Promise.resolve(0),
       ]);
+
+      // Menu-vs-served check for local meal prediction
+      if (mealPred) {
+        const menu = loadLocalWeeklyMenu(ctx.school?.id || 'default');
+        setMenuCheck(
+          verifyMealAgainstMenu({
+            menu,
+            gradeGroup: ctx.gradeGroup,
+            detectedItems: [mealPred.label],
+            plateWeightG: sensors.plateWeightG,
+          })
+        );
+      }
+
+      const bestFace =
+        allFaces.length > 0
+          ? [...allFaces].sort((a, b) => {
+              const areaA = (a.box[2] - a.box[0]) * (a.box[3] - a.box[1]);
+              const areaB = (b.box[2] - b.box[0]) * (b.box[3] - b.box[1]);
+              return areaB - areaA;
+            })[0]
+          : null;
+
+      // Update framing check once face box is known
+      if (ctx.qualityGuardOn && bestFace) {
+        const framed = await analyzeFrameQuality(studentSrc, bestFace.box);
+        setStudentQuality(framed);
+        if (!framed.ok && ctx.voiceEnabled && framed.issues[0]) {
+          speakMessage(formatSpokenQualityCue(ctx.lang, framed.issues[0]), ctx.lang, `qual-${framed.issues[0]}`, 12000);
+        }
+      }
+
+      // 3. Anti-spoofing liveness check (EAR blink + micro-motion + glare)
+      const liveness = ctx.livenessGuardOn
+        ? evaluateLiveness({
+            tracker: livenessTrackerRef.current,
+            ear: bestFace?.ear ?? null,
+            box: bestFace?.box ?? null,
+            glareRatio,
+            isLiveCamera: ctx.studentCamActive,
+          })
+        : null;
+      setLivenessResult(liveness);
+
+      if (liveness?.status === 'SPOOF_RISK' && ctx.voiceEnabled) {
+        speakMessage(formatSpokenSpoofWarning(ctx.lang), ctx.lang, 'spoof-risk', 14000);
+      }
+
+      // 4. Match ALL detected faces (powers Queue Mode & Single Student Mode)
+      const matchedQueue: MultiFaceDetectionItem[] = allFaces.map((f, idx) => {
+        const m = matchFaceDescriptor(f.descriptor, ctx.localFaceSamples, ctx.roster, ctx.matchThreshold);
+        const rosterStudent = m.rosterId ? ctx.roster.find((r) => r.id === m.rosterId) : null;
+        const already =
+          rosterStudent &&
+          (sessionLoggedIdsRef.current.has(`${todayKey}:${rosterStudent.id}`) ||
+            Boolean(isStudentAlreadyRecordedToday(rosterStudent, ctx.studentMeals, todayKey)));
+        return {
+          id: `qface-${idx}-${m.rosterId || 'unk'}`,
+          box: f.box,
+          descriptor: f.descriptor,
+          score: f.score,
+          ear: f.ear,
+          matchedRosterId: m.rosterId,
+          matchedName: m.studentName,
+          rollNumber: rosterStudent?.rollNumber || '',
+          confidence: m.confidence,
+          distance: m.distance,
+          isDuplicateToday: Boolean(already),
+          livenessStatus: liveness?.status || 'UNCERTAIN',
+        };
+      });
+      setQueueFaces(ctx.queueMode ? matchedQueue : []);
 
       let matchOutcome = {
         rosterId: '',
@@ -484,9 +620,9 @@ export function VisionConsole({
             : 'No clear face detected in Camera 2 frame.',
       };
 
-      if (faceResult.descriptor) {
+      if (bestFace) {
         matchOutcome = matchFaceDescriptor(
-          faceResult.descriptor,
+          bestFace.descriptor,
           ctx.localFaceSamples,
           ctx.roster,
           ctx.matchThreshold
@@ -500,8 +636,8 @@ export function VisionConsole({
         matchConfidence: matchOutcome.confidence,
         distance: matchOutcome.distance,
         matchReason: matchOutcome.reason,
-        facesDetected: faceResult.facesDetected,
-        studentBox: faceResult.box || undefined,
+        facesDetected: allFaces.length,
+        studentBox: bestFace?.box || undefined,
         mealPrediction: mealPred,
         inferenceMs: elapsed,
       };
@@ -522,13 +658,38 @@ export function VisionConsole({
         );
       }
 
-      if (found) {
+      // Single-student auto-logging with Duplicate Scan & Spoof Protection
+      if (!latest.queueMode && found) {
         if (latest.engineMode === 'local') {
           setMatchedStudent(found);
           setStudentName(found.studentName);
           setRollNumber(found.rollNumber);
           setClassName(`${found.className}-${found.section}`);
         }
+        const isDup =
+          latest.duplicateGuardOn &&
+          (sessionLoggedIdsRef.current.has(`${todayKey}:${found.id}`) ||
+            Boolean(isStudentAlreadyRecordedToday(found, latest.studentMeals, todayKey)));
+
+        if (isDup) {
+          setDuplicateBlockedName(found.studentName);
+          if (latest.voiceEnabled) {
+            speakMessage(
+              formatSpokenDuplicate(latest.lang, found.studentName),
+              latest.lang,
+              `dup-${found.id}`,
+              18000
+            );
+          }
+          setLastLiveSyncMsg(`Duplicate blocked: ${found.studentName} already logged today`);
+          return;
+        }
+
+        if (latest.livenessGuardOn && liveness?.status === 'SPOOF_RISK') {
+          setLastLiveSyncMsg(`Blocked: suspected photo/screen spoof`);
+          return;
+        }
+
         const hasFilled = mealPred ? mealPred.isFilledPlate : true;
         if (latest.voiceEnabled && matchOutcome.confidence >= 60) {
           speakMessage(
@@ -561,14 +722,15 @@ export function VisionConsole({
             hasFilledPlate: hasFilled,
             visionVerified: true,
             matchedConfidence: matchOutcome.confidence,
-            visionNote: `Local offline match (${elapsed} ms, dist ${matchOutcome.distance})`.slice(0, 290),
+            visionNote: `Local offline match (${elapsed} ms, dist ${matchOutcome.distance}${liveness ? `, ${liveness.status}` : ''})`.slice(0, 290),
             photoThumbUrl: thumb,
-            dateKey: getTodayDateKey(),
+            dateKey: todayKey,
             notes: `Auto-updated locally (${matchOutcome.confidence}% match · 0 API quota)`,
           };
 
           if (!navigator.onLine) {
             await enqueueSyncItem({ kind: 'student_meal', payload: mealPayload });
+            sessionLoggedIdsRef.current.add(`${todayKey}:${found.id}`);
             onQueueChanged();
             setLastLiveSyncMsg(`Queued offline: ${found.studentName}`);
           } else {
@@ -579,6 +741,7 @@ export function VisionConsole({
                 existingRecords: latest.studentMeals,
                 data: mealPayload,
               });
+              sessionLoggedIdsRef.current.add(`${todayKey}:${found.id}`);
               setLastLiveSyncMsg(
                 `Local ${up.action} ${found.studentName} at ${new Date().toLocaleTimeString('en-IN', {
                   hour: '2-digit',
@@ -588,6 +751,7 @@ export function VisionConsole({
               );
             } catch {
               await enqueueSyncItem({ kind: 'student_meal', payload: mealPayload });
+              sessionLoggedIdsRef.current.add(`${todayKey}:${found.id}`);
               onQueueChanged();
               setLastLiveSyncMsg(`Queued offline: ${found.studentName}`);
             }
@@ -599,6 +763,77 @@ export function VisionConsole({
     } finally {
       localInFlightRef.current = false;
       setLocalScanning(false);
+    }
+  };
+
+  const handleLogAllQueueFaces = async () => {
+    const newMatches = queueFaces.filter(
+      (f) => f.matchedRosterId && f.confidence >= 58 && (!duplicateGuardOn || !f.isDuplicateToday)
+    );
+    if (newMatches.length === 0) {
+      onNotify('info', 'No new unlogged students detected in the queue frame.');
+      return;
+    }
+    if (!userUid) {
+      onRequireSignIn();
+      return;
+    }
+    setQueueLogging(true);
+    const todayKey = getTodayDateKey();
+    const studentSrc = studentCamActive ? grabFrameFromVideo(studentVideoRef.current) || studentUrl : studentUrl;
+    const thumb = await compressToThumb(studentSrc);
+    let logged = 0;
+
+    try {
+      for (const face of newMatches) {
+        const stu = roster.find((r) => r.id === face.matchedRosterId);
+        if (!stu) continue;
+        const mealPayload = {
+          rosterId: stu.id,
+          studentName: stu.studentName,
+          rollNumber: stu.rollNumber,
+          gender: stu.gender,
+          age: stu.age,
+          className: stu.className,
+          section: stu.section,
+          gradeGroup: stu.gradeGroup,
+          guardianName: stu.guardianName,
+          mealItems: localIdentify?.mealPrediction ? [localIdentify.mealPrediction.label] : ['Queue Verified Meal'],
+          hasFilledPlate: localIdentify?.mealPrediction ? localIdentify.mealPrediction.isFilledPlate : true,
+          visionVerified: true,
+          matchedConfidence: face.confidence,
+          visionNote: `Multi-face queue scan (${face.confidence}% match · dist ${face.distance})`.slice(0, 290),
+          photoThumbUrl: thumb,
+          dateKey: todayKey,
+          notes: `Logged via Lunch-Rush Queue Mode`,
+        };
+        if (!navigator.onLine) {
+          await enqueueSyncItem({ kind: 'student_meal', payload: mealPayload });
+          onQueueChanged();
+        } else {
+          await upsertTodayStudentMeal({
+            uid: userUid,
+            school,
+            existingRecords: studentMeals,
+            data: mealPayload,
+          });
+        }
+        sessionLoggedIdsRef.current.add(`${todayKey}:${stu.id}`);
+        logged += 1;
+      }
+      setQueueFaces((prev) =>
+        prev.map((f) =>
+          newMatches.some((n) => n.matchedRosterId === f.matchedRosterId)
+            ? { ...f, isDuplicateToday: true }
+            : f
+        )
+      );
+      setLastLiveSyncMsg(`Queue batch logged ${logged} student(s)`);
+      onNotify('success', `Queue Mode: logged ${logged} student(s) simultaneously.`);
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : 'Queue batch logging failed.');
+    } finally {
+      setQueueLogging(false);
     }
   };
 
@@ -1010,6 +1245,16 @@ export function VisionConsole({
         ]);
         setMealResult(mealRes);
         setStudentResult(studentRes);
+        setMenuCheck(
+          verifyMealAgainstMenu({
+            menu: loadLocalWeeklyMenu(school?.id || 'default'),
+            gradeGroup,
+            detectedItems: mealRes.foodItems,
+            plateWeightG: sensors.plateWeightG,
+            caloriesEstimate: mealRes.caloriesEstimate,
+            proteinEstimateG: mealRes.proteinEstimateG,
+          })
+        );
         setShowBoxes(true);
         onNotify(
           mealRes.status === 'CRITICAL'
@@ -1024,6 +1269,16 @@ export function VisionConsole({
         const mealRes = await callInspectApi(mealPayload, 'meal_quality');
         setMealResult(mealRes);
         setStudentResult(null);
+        setMenuCheck(
+          verifyMealAgainstMenu({
+            menu: loadLocalWeeklyMenu(school?.id || 'default'),
+            gradeGroup,
+            detectedItems: mealRes.foodItems,
+            plateWeightG: sensors.plateWeightG,
+            caloriesEstimate: mealRes.caloriesEstimate,
+            proteinEstimateG: mealRes.proteinEstimateG,
+          })
+        );
         setShowBoxes(true);
         onNotify(
           mealRes.status === 'CRITICAL' ? 'error' : mealRes.status === 'WARNING' ? 'info' : 'success',
@@ -1257,6 +1512,27 @@ export function VisionConsole({
               }`}
             >
               {t.singleCam}
+            </button>
+          </div>
+
+          <div className="flex items-center gap-1 p-1 bg-slate-200/70 rounded-md">
+            <button
+              type="button"
+              onClick={() => setQueueMode(false)}
+              className={`px-2.5 py-1.5 text-xs font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
+                !queueMode ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              {t.singleStudent}
+            </button>
+            <button
+              type="button"
+              onClick={() => setQueueMode(true)}
+              className={`px-2.5 py-1.5 text-xs font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
+                queueMode ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              {t.queueMode}
             </button>
           </div>
         </div>
@@ -1553,21 +1829,28 @@ export function VisionConsole({
                 )}
               </div>
 
-              <div className="px-3.5 py-2 border-t border-slate-100 flex items-center justify-between text-[11px] text-slate-600 mt-auto">
+              <div className="px-3.5 py-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600 mt-auto">
                 <span className="truncate">{mealLabel}</span>
-                {mealResult && (
-                  <span
-                    className={`font-mono font-semibold whitespace-nowrap ml-2 ${
-                      mealResult.status === 'PASS'
-                        ? 'text-emerald-700'
-                        : mealResult.status === 'WARNING'
-                        ? 'text-amber-700'
-                        : 'text-red-700'
-                    }`}
-                  >
-                    {mealResult.status} · {mealResult.overallScore}/100
-                  </span>
-                )}
+                <div className="flex items-center gap-2 ml-auto">
+                  {mealQuality && !mealQuality.ok && (
+                    <span className="text-amber-700 font-medium whitespace-nowrap">
+                      {mealQuality.issues[0] === 'BLURRY' ? 'Blurry' : 'Low light'}
+                    </span>
+                  )}
+                  {mealResult && (
+                    <span
+                      className={`font-mono font-semibold whitespace-nowrap ${
+                        mealResult.status === 'PASS'
+                          ? 'text-emerald-700'
+                          : mealResult.status === 'WARNING'
+                          ? 'text-amber-700'
+                          : 'text-red-700'
+                      }`}
+                    >
+                      {mealResult.status} · {mealResult.overallScore}/100
+                    </span>
+                  )}
+                </div>
               </div>
             </section>
 
@@ -1631,18 +1914,38 @@ export function VisionConsole({
                   {studentCamActive ? (
                     <>
                       <video ref={studentVideoRef} playsInline muted className="w-full h-full object-cover" />
-                      {localIdentify?.studentBox && showBoxes && (
+                      {showBoxes && queueMode && queueFaces.length > 0 ? (
                         <DetectionOverlays
-                          detections={[
-                            {
-                              label: localMatchedStudent
-                                ? `${localMatchedStudent.studentName} · Roll ${localMatchedStudent.rollNumber} (${localIdentify.matchConfidence}%)`
-                                : `Face (${localIdentify.distance})`,
-                              category: localMatchedStudent ? 'FILLED_PLATE' : 'STUDENT',
-                              box_2d: localIdentify.studentBox,
-                            },
-                          ]}
+                          detections={queueFaces.map((f) => ({
+                            label: f.matchedRosterId
+                              ? `${f.matchedName}${f.rollNumber ? ` #${f.rollNumber}` : ''} (${f.confidence}%)${f.isDuplicateToday ? ' · Logged' : ''}`
+                              : `Unknown (${f.distance})`,
+                            category: !f.matchedRosterId
+                              ? 'STUDENT'
+                              : f.isDuplicateToday
+                              ? 'EMPTY_PLATE'
+                              : 'FILLED_PLATE',
+                            box_2d: f.box,
+                          }))}
                         />
+                      ) : (
+                        localIdentify?.studentBox && showBoxes && (
+                          <DetectionOverlays
+                            detections={[
+                              {
+                                label: localMatchedStudent
+                                  ? `${localMatchedStudent.studentName} · Roll ${localMatchedStudent.rollNumber} (${localIdentify.matchConfidence}%)`
+                                  : `Face (${localIdentify.distance})`,
+                                category: duplicateBlockedName
+                                  ? 'EMPTY_PLATE'
+                                  : localMatchedStudent
+                                  ? 'FILLED_PLATE'
+                                  : 'STUDENT',
+                                box_2d: localIdentify.studentBox,
+                              },
+                            ]}
+                          />
+                        )
                       )}
                       <button
                         type="button"
@@ -1663,18 +1966,38 @@ export function VisionConsole({
                         onError={() => setStudentImgFailed(true)}
                         className="w-full h-full object-cover"
                       />
-                      {localIdentify?.studentBox && showBoxes && (
+                      {showBoxes && queueMode && queueFaces.length > 0 ? (
                         <DetectionOverlays
-                          detections={[
-                            {
-                              label: localMatchedStudent
-                                ? `${localMatchedStudent.studentName} · Roll ${localMatchedStudent.rollNumber} (${localIdentify.matchConfidence}%)`
-                                : `Face (${localIdentify.distance})`,
-                              category: localMatchedStudent ? 'FILLED_PLATE' : 'STUDENT',
-                              box_2d: localIdentify.studentBox,
-                            },
-                          ]}
+                          detections={queueFaces.map((f) => ({
+                            label: f.matchedRosterId
+                              ? `${f.matchedName}${f.rollNumber ? ` #${f.rollNumber}` : ''} (${f.confidence}%)${f.isDuplicateToday ? ' · Logged' : ''}`
+                              : `Unknown (${f.distance})`,
+                            category: !f.matchedRosterId
+                              ? 'STUDENT'
+                              : f.isDuplicateToday
+                              ? 'EMPTY_PLATE'
+                              : 'FILLED_PLATE',
+                            box_2d: f.box,
+                          }))}
                         />
+                      ) : (
+                        localIdentify?.studentBox && showBoxes && (
+                          <DetectionOverlays
+                            detections={[
+                              {
+                                label: localMatchedStudent
+                                  ? `${localMatchedStudent.studentName} · Roll ${localMatchedStudent.rollNumber} (${localIdentify.matchConfidence}%)`
+                                  : `Face (${localIdentify.distance})`,
+                                category: duplicateBlockedName
+                                  ? 'EMPTY_PLATE'
+                                  : localMatchedStudent
+                                  ? 'FILLED_PLATE'
+                                  : 'STUDENT',
+                                box_2d: localIdentify.studentBox,
+                              },
+                            ]}
+                          />
+                        )
                       )}
                       {studentResult && showBoxes && studentResult.detections.length > 0 && (
                         <DetectionOverlays detections={studentResult.detections} />
@@ -1689,13 +2012,33 @@ export function VisionConsole({
                   )}
                 </div>
 
-                <div className="px-3.5 py-2 border-t border-slate-100 flex items-center justify-between text-[11px] text-slate-600 mt-auto">
+                <div className="px-3.5 py-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600 mt-auto">
                   <span className="truncate">{studentLabel}</span>
-                  {studentResult && (
-                    <span className="font-mono font-semibold text-blue-800 whitespace-nowrap ml-2">
-                      {studentResult.studentsDetected} students · {studentResult.platesWithFood} filled
-                    </span>
-                  )}
+                  <div className="flex items-center gap-2 ml-auto">
+                    {studentQuality && !studentQuality.ok && (
+                      <span className="text-amber-700 font-medium whitespace-nowrap">
+                        {studentQuality.issues[0].replace(/_/g, ' ').toLowerCase()}
+                      </span>
+                    )}
+                    {livenessResult && (
+                      <span
+                        className={`font-mono font-semibold whitespace-nowrap ${
+                          livenessResult.status === 'LIVE'
+                            ? 'text-emerald-700'
+                            : livenessResult.status === 'SPOOF_RISK'
+                            ? 'text-red-700'
+                            : 'text-slate-500'
+                        }`}
+                      >
+                        {livenessResult.status === 'SPOOF_RISK' ? 'Spoof Risk' : livenessResult.status === 'LIVE' ? 'Live' : 'Static'}
+                      </span>
+                    )}
+                    {studentResult && (
+                      <span className="font-mono font-semibold text-blue-800 whitespace-nowrap">
+                        {studentResult.studentsDetected} students · {studentResult.platesWithFood} filled
+                      </span>
+                    )}
+                  </div>
                 </div>
               </section>
             )}
@@ -1805,6 +2148,84 @@ export function VisionConsole({
                       />
                     </div>
 
+                    <div className="pt-1.5 border-t border-slate-200/70 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-700">
+                      <label className="inline-flex items-center gap-1 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={qualityGuardOn}
+                          onChange={(e) => setQualityGuardOn(e.target.checked)}
+                          className="rounded border-slate-300 text-teal-700"
+                        />
+                        Quality Guard
+                      </label>
+                      <label className="inline-flex items-center gap-1 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={livenessGuardOn}
+                          onChange={(e) => setLivenessGuardOn(e.target.checked)}
+                          className="rounded border-slate-300 text-teal-700"
+                        />
+                        Liveness Check
+                      </label>
+                      <label className="inline-flex items-center gap-1 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={duplicateGuardOn}
+                          onChange={(e) => setDuplicateGuardOn(e.target.checked)}
+                          className="rounded border-slate-300 text-teal-700"
+                        />
+                        No Duplicate
+                      </label>
+                    </div>
+
+                    {duplicateBlockedName && (
+                      <div className="px-2.5 py-1.5 rounded bg-amber-50 border border-amber-200 text-[11px] text-amber-900">
+                        Duplicate blocked: <strong>{duplicateBlockedName}</strong> is already logged for today&apos;s meal.
+                      </div>
+                    )}
+
+                    {studentQuality && !studentQuality.ok && (
+                      <div className="px-2.5 py-1.5 rounded bg-amber-50 border border-amber-200 text-[11px] text-amber-900">
+                        Camera Guard: {studentQuality.message}
+                      </div>
+                    )}
+
+                    {livenessResult && livenessResult.status === 'SPOOF_RISK' && (
+                      <div className="px-2.5 py-1.5 rounded bg-red-50 border border-red-200 text-[11px] text-red-900">
+                        Liveness Alert: {livenessResult.reason}
+                      </div>
+                    )}
+
+                    {queueMode && queueFaces.length > 0 && (
+                      <div className="pt-2 border-t border-slate-200/70 space-y-2">
+                        <div className="flex items-center justify-between text-[11px]">
+                          <span className="font-semibold text-slate-900">
+                            Queue Frame ({queueFaces.length} face(s))
+                          </span>
+                          <button
+                            type="button"
+                            disabled={queueLogging}
+                            onClick={() => void handleLogAllQueueFaces()}
+                            className="px-2.5 py-1 text-[11px] font-semibold bg-teal-700 text-white rounded hover:bg-teal-800 disabled:opacity-50 cursor-pointer"
+                          >
+                            {queueLogging ? 'Logging...' : 'Log All New'}
+                          </button>
+                        </div>
+                        <div className="space-y-1 max-h-28 overflow-y-auto">
+                          {queueFaces.map((f) => (
+                            <div key={f.id} className="flex items-center justify-between text-[11px] px-2 py-1 bg-white border border-slate-200 rounded">
+                              <span className="truncate font-medium text-slate-800">
+                                {f.matchedRosterId ? `${f.matchedName} (Roll ${f.rollNumber})` : 'Unmatched Face'}
+                              </span>
+                              <span className={`font-mono whitespace-nowrap ml-2 ${f.isDuplicateToday ? 'text-amber-700' : f.matchedRosterId ? 'text-emerald-700' : 'text-slate-400'}`}>
+                                {f.isDuplicateToday ? 'Already Logged' : f.matchedRosterId ? `${f.confidence}%` : `${f.distance}`}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
                     <div className="pt-1.5 border-t border-slate-200/70 text-[11px] text-slate-700 flex flex-wrap items-center justify-between gap-2">
                       <span>
                         <strong>Meal class:</strong>{' '}
@@ -1822,6 +2243,15 @@ export function VisionConsole({
                         Train
                       </button>
                     </div>
+
+                    {menuCheck && !menuCheck.compliant && (
+                      <div className="px-2.5 py-1.5 rounded bg-amber-50 border border-amber-200 text-[11px] text-amber-900 space-y-0.5">
+                        <div className="font-semibold">Menu Check ({menuCheck.day}): {menuCheck.expectedTitle}</div>
+                        {menuCheck.warnings.map((w, i) => (
+                          <div key={i}>• {w}</div>
+                        ))}
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -1980,6 +2410,20 @@ export function VisionConsole({
                   <p className="text-slate-700 leading-relaxed">
                     {mealResult.foodItems.length > 0 ? mealResult.foodItems.join(' · ') : 'No food items detected.'}
                   </p>
+                  {menuCheck && (
+                    <div
+                      className={`mt-2 px-2.5 py-1.5 rounded border text-[11px] ${
+                        menuCheck.compliant
+                          ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                          : 'bg-amber-50 border-amber-200 text-amber-900'
+                      }`}
+                    >
+                      <strong>{menuCheck.day} Menu Check:</strong>{' '}
+                      {menuCheck.compliant
+                        ? `Matches ${menuCheck.expectedTitle}`
+                        : menuCheck.warnings.join(' · ')}
+                    </div>
+                  )}
                   <p className="text-slate-600 mt-2">
                     <span className="font-semibold text-slate-800">Action:</span> {mealResult.recommendedAction}
                   </p>
